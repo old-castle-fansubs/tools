@@ -2,7 +2,7 @@
 name = "oc_tools"
 version = "0.1"
 description = "OldCastle tools"
-authors = ["Marcin Kurczewski <dash@wind.garden>"]
+authors = ["Laura Kurczewska <dash@bad.pink>"]
 repository = "https://github.com/bubblesub/ass_lint"
 packages = [
     { include = "oc_tools" },
