@@ -472,53 +472,80 @@ def fixture_staged(batch: Path, tmp_path: Path) -> Path:
     return directory
 
 
+class FakePublisher:
+    def __init__(self, sites: "FakeSites", name: str, url: str) -> None:
+        self.sites = sites
+        self.name = name
+        self.url = url
+
+    def publish(
+        self, _release: Any, _torrent: Path, state: dict, dry_run: bool
+    ) -> str:
+        if self.name in self.sites.down:
+            raise RuntimeError(f"{self.name} is down")
+        self.sites.posts.append(self.name)
+        if self.name == "oldcastle.moe":
+            self.sites.site_states.append(
+                {**json.loads(json.dumps(state)), "dry_run": dry_run}
+            )
+            return ""
+        return "" if dry_run else self.url
+
+
 class FakeSites:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.down: set[str] = set()
         self.posts: list[str] = []
-        self.site_payloads: list[dict[str, Any]] = []
-        monkeypatch.setattr(
-            release,
-            "POSTERS",
-            {
-                "nyaa.si": self.poster("nyaa.si", "https://nyaa.si/view/1"),
-                "anidex.info": self.poster(
-                    "anidex.info", "https://anidex.info/torrent/2"
-                ),
-            },
-        )
-        monkeypatch.setattr(release, "add_to_site", self.add_to_site)
+        self.site_states: list[dict[str, Any]] = []
+        fakes = [
+            FakePublisher(self, "nyaa.si", "https://nyaa.si/view/1"),
+            FakePublisher(self, "other", "https://other/2"),
+            FakePublisher(self, "oldcastle.moe", ""),
+        ]
+        monkeypatch.setattr(release, "publishers", lambda: fakes)
 
-    def poster(self, site: str, url: str) -> Any:
-        def post(_release: Any, _torrent: Path, dry_run: bool) -> str:
-            if site in self.down:
-                raise RuntimeError(f"{site} is down")
-            self.posts.append(site)
-            return "" if dry_run else url
 
-        return post
+def test_publishers() -> None:
+    assert [cls.name for cls in release.Publisher.registry] == [
+        "nyaa.si",
+        "anidex.info",
+        "oldcastle.moe",
+    ]
+    assert [p.name for p in release.publishers()] == [
+        "nyaa.si",
+        "oldcastle.moe",
+    ]
 
-    def add_to_site(self, payload: str, dry_run: bool) -> None:
-        if "oldcastle.moe" in self.down:
-            raise subprocess.CalledProcessError(1, ["manage.py"])
-        self.site_payloads.append({**json.loads(payload), "dry_run": dry_run})
+
+def test_disabling_a_publisher(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(release.Nyaa, "enabled", False)
+    assert [p.name for p in release.publishers()] == ["oldcastle.moe"]
+
+
+def test_only_offers_enabled_publishers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "sys.argv", ["release", "publish", "x", "--only", "anidex.info"]
+    )
+    with pytest.raises(SystemExit):
+        release.parse_args()
 
 
 def test_nebula_publish(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sites = FakeSites(monkeypatch)
     release.nebula_publish(staged, only=[], dry_run=False)
 
-    assert sites.posts == ["nyaa.si", "anidex.info"]
-    (payload,) = sites.site_payloads
-    assert payload["links"][1:] == [
+    assert sites.posts == ["nyaa.si", "other", "oldcastle.moe"]
+    (site,) = sites.site_states
+    assert list(site["links"].values()) == [
         "https://nyaa.si/view/1",
-        "https://anidex.info/torrent/2",
+        "https://other/2",
     ]
-    assert payload["links"][0].startswith("magnet:")
     state = json.loads((staged / "state.json").read_text())
     assert state["links"] == {
         "nyaa.si": "https://nyaa.si/view/1",
-        "anidex.info": "https://anidex.info/torrent/2",
+        "other": "https://other/2",
     }
 
 
@@ -529,15 +556,20 @@ def test_nebula_publish_retries_only_what_failed(
     sites.down = {"nyaa.si"}
     with pytest.raises(SystemExit, match="nyaa.si"):
         release.nebula_publish(staged, only=[], dry_run=False)
-    assert sites.posts == ["anidex.info"]
+    assert sites.posts == ["other", "oldcastle.moe"]
 
     sites.down = set()
     release.nebula_publish(staged, only=[], dry_run=False)
-    assert sites.posts == ["anidex.info", "nyaa.si"]
+    assert sites.posts == [
+        "other",
+        "oldcastle.moe",
+        "nyaa.si",
+        "oldcastle.moe",
+    ]
 
-    first, second = sites.site_payloads
+    first, second = sites.site_states
     assert first["release_date"] == second["release_date"]
-    assert len(second["links"]) == 3
+    assert len(second["links"]) == 2
 
 
 def test_nebula_publish_site_down(
@@ -549,16 +581,15 @@ def test_nebula_publish_site_down(
         release.nebula_publish(staged, only=[], dry_run=False)
     sites.down = set()
     release.nebula_publish(staged, only=[], dry_run=False)
-    assert sites.posts == ["nyaa.si", "anidex.info"]
+    assert sites.posts == ["nyaa.si", "other", "oldcastle.moe"]
 
 
 def test_nebula_publish_only(
     staged: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sites = FakeSites(monkeypatch)
-    release.nebula_publish(staged, only=["anidex.info"], dry_run=False)
-    assert sites.posts == ["anidex.info"]
-    assert sites.site_payloads == []
+    release.nebula_publish(staged, only=["other"], dry_run=False)
+    assert sites.posts == ["other"]
 
 
 def test_nebula_publish_dry_run_keeps_nothing(
@@ -566,12 +597,18 @@ def test_nebula_publish_dry_run_keeps_nothing(
 ) -> None:
     sites = FakeSites(monkeypatch)
     release.nebula_publish(staged, only=[], dry_run=True)
-    assert sites.posts == ["nyaa.si", "anidex.info"]
-    assert sites.site_payloads[0]["dry_run"] is True
+    assert sites.posts == ["nyaa.si", "other", "oldcastle.moe"]
+    assert sites.site_states[0]["dry_run"] is True
     assert not (staged / "state.json").exists()
 
 
-def test_post_nyaa(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def staged_release(staged: Path) -> Any:
+    return release.Release.from_dict(
+        json.loads((staged / "release.json").read_text())
+    )
+
+
+def test_nyaa(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import requests
 
     sent: dict[str, Any] = {}
@@ -590,11 +627,10 @@ def test_post_nyaa(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setenv("NYAA_SI_USER", "user")
     monkeypatch.setenv("NYAA_SI_PASS", "pass")
-    made = release.Release.from_dict(
-        json.loads((staged / "release.json").read_text())
-    )
 
-    url = release.post_nyaa(made, staged / "release.torrent", dry_run=False)
+    url = release.Nyaa().publish(
+        staged_release(staged), staged / "release.torrent", {}, False
+    )
 
     assert url == "https://nyaa.si/view/9"
     assert sent["url"] == "https://nyaa.si/api/upload"
@@ -605,7 +641,31 @@ def test_post_nyaa(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert data["complete"] is True
 
 
-def test_post_dry_run_sends_nothing(
+def test_site(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        release,
+        "run",
+        lambda command, **kwargs: calls.append((command, kwargs)),
+    )
+    state = {
+        "release_date": "2026-12-14T18:00:00+01:00",
+        "links": {"nyaa.si": "https://nyaa.si/view/1"},
+    }
+
+    url = release.Site().publish(
+        staged_release(staged), staged / "release.torrent", state, True
+    )
+
+    assert url == ""
+    ((command, kwargs),) = calls
+    assert command[-3:] == ["add_release", "-", "--check"]
+    payload = json.loads(kwargs["input"])
+    assert payload["release_date"] == state["release_date"]
+    assert payload["links"][1:] == ["https://nyaa.si/view/1"]
+
+
+def test_dry_run_sends_nothing(
     staged: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import requests
@@ -613,11 +673,11 @@ def test_post_dry_run_sends_nothing(
     monkeypatch.setattr(
         requests, "post", lambda *_, **__: pytest.fail("posted")
     )
-    made = release.Release.from_dict(
-        json.loads((staged / "release.json").read_text())
-    )
-    assert release.post_nyaa(made, staged / "release.torrent", True) == ""
-    assert release.post_anidex(made, staged / "release.torrent", True) == ""
+    for publisher in [release.Nyaa(), release.Anidex()]:
+        result = publisher.publish(
+            staged_release(staged), staged / "release.torrent", {}, True
+        )
+        assert result == ""
 
 
 # --- prepare, cancel ------------------------------------------------------------

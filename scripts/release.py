@@ -10,7 +10,7 @@
 # [tool.uv]
 # exclude-newer = "2026-11-25T00:00:00Z"
 # ///
-"""Release a file or a batch directory on nyaa.si, anidex.info and the site.
+"""Release a file or a batch directory on nyaa.si and the site.
 
     release prepare "[OldCastle] Title - 05 [ABCD1005].mkv" --at "mon 18:00"
 
@@ -22,7 +22,7 @@ safe. They climb one rung of exposure at a time:
   check TARGET   nebula, read-only: would the site take this release?
   seed TARGET    frost: copy the files there and seed them from transmission
   stage TARGET   nebula: upload the release, and with --at time its publish
-  publish TARGET public: post to nyaa.si and anidex.info, then the site
+  publish TARGET public: post to nyaa.si, then the site
 
   prepare PATH   all of the steps in order, up to --until (default: all)
   status TARGET  which steps are done
@@ -50,6 +50,8 @@ staging again moves or, without --at, removes the timer.
 publish starts that service and waits for it. What each site has
 accepted is kept in state.json on nebula, so it never posts twice. --only
 limits it to some of the sites and --dry-run prints what it would send.
+Each site is a Publisher in this script; setting enabled = False on one
+stops posting there (anidex.info, down since late 2026, is off).
 
 --at takes "now", a weekday and time ("mon 18:00", the next one to come),
 "HH:MM" (the next one to come) or "YYYY-MM-DD HH:MM", all Europe/Warsaw.
@@ -61,6 +63,7 @@ Needs mkvtoolnix, rsync and ssh access to frost and nebula.
 
 import argparse
 import base64
+import io
 import json
 import os
 import re
@@ -73,14 +76,13 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, cast
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Europe/Warsaw")
 DEFAULT_AT = "mon 18:00"
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 STEPS = ["torrent", "check", "seed", "stage", "publish"]
-SITES = ["nyaa.si", "anidex.info", "oldcastle.moe"]
 
 TRACKERS = [
     "http://anidex.moe:6969/announce",
@@ -101,13 +103,6 @@ NEBULA_ENV = "/srv/oldcastle/release.env"
 NEBULA_APP_DIR = "/srv/oldcastle/app"
 NEBULA_UV = "/usr/local/bin/uv"
 UNIT_DIR = "/etc/systemd/system"
-
-NYAA_URL = "https://nyaa.si/api/upload"
-NYAA_CATEGORY = "1_2"  # anime, English-translated
-NYAA_INFO = "https://oldcastle.moe"
-ANIDEX_URL = "https://anidex.info/api/"
-ANIDEX_CATEGORY = 1  # anime, subbed
-ANIDEX_LANGUAGE = 1  # English
 
 LANGUAGES = {"eng": "en", "pol": "pl", "rum": "ro", "dut": "nl"}
 
@@ -748,97 +743,163 @@ def step_publish(workspace: Workspace, only: list[str], dry_run: bool) -> None:
 # --- nebula, as svc-oldcastle -------------------------------------------
 
 
-def post_nyaa(release: Release, torrent_path: Path, dry_run: bool) -> str:
-    data = {
-        "torrent_data": json.dumps(
-            {
-                "name": release.name,
-                "category": NYAA_CATEGORY,
-                "information": NYAA_INFO,
-                "description": "",
-                "anonymous": False,
-                "hidden": False,
-                "complete": release.is_batch,
-                "remake": False,
-                "trusted": True,
-            }
+class Publisher:
+    """A place publish posts a release to.
+
+    Subclasses register themselves and run in the order they are defined
+    here, so the site, which links to the others, comes last. Set enabled
+    = False on one to stop posting there.
+    """
+
+    registry: ClassVar[list[type["Publisher"]]] = []
+    name: ClassVar[str]
+    enabled: ClassVar[bool] = True
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        Publisher.registry.append(cls)
+
+    def publish(
+        self,
+        release: Release,
+        torrent_path: Path,
+        state: dict[str, Any],
+        dry_run: bool,
+    ) -> str:
+        """Post the release; return its URL there, or "" if it has none."""
+        raise NotImplementedError
+
+
+class Nyaa(Publisher):
+    name = "nyaa.si"
+    url = "https://nyaa.si/api/upload"
+    category = "1_2"  # anime, English-translated
+    information = "https://oldcastle.moe"
+
+    def publish(
+        self,
+        release: Release,
+        torrent_path: Path,
+        state: dict[str, Any],
+        dry_run: bool,
+    ) -> str:
+        data = {
+            "torrent_data": json.dumps(
+                {
+                    "name": release.name,
+                    "category": self.category,
+                    "information": self.information,
+                    "description": "",
+                    "anonymous": False,
+                    "hidden": False,
+                    "complete": release.is_batch,
+                    "remake": False,
+                    "trusted": True,
+                }
+            )
+        }
+        if dry_run:
+            print(f"{self.name}: would post {data}")
+            return ""
+
+        import requests
+
+        with torrent_path.open("rb") as handle:
+            response = requests.post(
+                self.url,
+                auth=(os.environ["NYAA_SI_USER"], os.environ["NYAA_SI_PASS"]),
+                data=data,
+                files={"torrent": (f"{release.name}.torrent", handle)},
+                timeout=120,
+            )
+        response.raise_for_status()
+        result = response.json()
+        if result.get("errors"):
+            raise RuntimeError(f"{self.name}: {result['errors']}")
+        return result["url"]
+
+
+class Anidex(Publisher):
+    name = "anidex.info"
+    enabled = False  # down since late 2026: its DNS points at 127.0.0.1
+    url = "https://anidex.info/api/"
+    category = 1  # anime, subbed
+    language = 1  # English
+
+    def publish(
+        self,
+        release: Release,
+        torrent_path: Path,
+        state: dict[str, Any],
+        dry_run: bool,
+    ) -> str:
+        data: dict[str, Any] = {
+            "subcat_id": self.category,
+            "lang_id": self.language,
+            "tt_api": 1,
+            "private": 0,
+        }
+        if dry_run:
+            print(f"{self.name}: would post {data} and the group's key")
+            return ""
+
+        import requests
+
+        data["api_key"] = os.environ["ANIDEX_API_KEY"]
+        data["group_id"] = os.environ["ANIDEX_GROUP_ID"]
+        with torrent_path.open("rb") as handle:
+            response = requests.post(
+                self.url,
+                data=data,
+                files={"file": (f"{release.name}.torrent", handle)},
+                timeout=120,
+            )
+        response.raise_for_status()
+        if not response.text.startswith("https://"):
+            raise RuntimeError(f"{self.name}: {response.text}")
+        return response.text.strip()
+
+
+class Site(Publisher):
+    name = "oldcastle.moe"
+
+    def publish(
+        self,
+        release: Release,
+        torrent_path: Path,
+        state: dict[str, Any],
+        dry_run: bool,
+    ) -> str:
+        # add_release is idempotent, so this runs on every attempt and
+        # picks up links posted since
+        command = [
+            f"{NEBULA_APP_DIR}/.venv/bin/python",
+            f"{NEBULA_APP_DIR}/app/manage.py",
+            "add_release",
+            "-",
+        ]
+        if dry_run:
+            command.append("--check")
+        payload = release.site_payload(
+            state["release_date"], list(state["links"].values())
         )
-    }
-    if dry_run:
-        print(f"nyaa.si: would post {data}")
+        run(command, input=payload, text=True, check=True)
         return ""
 
-    import requests
 
-    with torrent_path.open("rb") as handle:
-        response = requests.post(
-            NYAA_URL,
-            auth=(os.environ["NYAA_SI_USER"], os.environ["NYAA_SI_PASS"]),
-            data=data,
-            files={"torrent": (f"{release.name}.torrent", handle)},
-            timeout=120,
-        )
-    response.raise_for_status()
-    result = response.json()
-    if result.get("errors"):
-        raise RuntimeError(f"nyaa.si: {result['errors']}")
-    return result["url"]
-
-
-def post_anidex(release: Release, torrent_path: Path, dry_run: bool) -> str:
-    data: dict[str, Any] = {
-        "subcat_id": ANIDEX_CATEGORY,
-        "lang_id": ANIDEX_LANGUAGE,
-        "tt_api": 1,
-        "private": 0,
-    }
-    if dry_run:
-        print(f"anidex.info: would post {data} and the group's key")
-        return ""
-
-    import requests
-
-    data["api_key"] = os.environ["ANIDEX_API_KEY"]
-    data["group_id"] = os.environ["ANIDEX_GROUP_ID"]
-    with torrent_path.open("rb") as handle:
-        response = requests.post(
-            ANIDEX_URL,
-            data=data,
-            files={"file": (f"{release.name}.torrent", handle)},
-            timeout=120,
-        )
-    response.raise_for_status()
-    if not response.text.startswith("https://"):
-        raise RuntimeError(f"anidex.info: {response.text}")
-    return response.text.strip()
-
-
-def add_to_site(payload: str, dry_run: bool) -> None:
-    command = [
-        f"{NEBULA_APP_DIR}/.venv/bin/python",
-        f"{NEBULA_APP_DIR}/app/manage.py",
-        "add_release",
-        "-",
-    ]
-    if dry_run:
-        command.append("--check")
-    run(command, input=payload, text=True, check=True)
-
-
-POSTERS: dict[str, Callable[[Release, Path, bool], str]] = {
-    "nyaa.si": post_nyaa,
-    "anidex.info": post_anidex,
-}
+def publishers() -> list[Publisher]:
+    return [cls() for cls in Publisher.registry if cls.enabled]
 
 
 def nebula_publish(directory: Path, only: list[str], dry_run: bool) -> None:
     release = Release.from_dict(
         json.loads((directory / "release.json").read_text())
     )
+    # keep our lines in order with those of add_release in the journal
+    cast(io.TextIOWrapper, sys.stdout).reconfigure(line_buffering=True)
     torrent_path = directory / "release.torrent"
     state_path = directory / "state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
-    sites = only or SITES
 
     def save() -> None:
         if not dry_run:
@@ -850,33 +911,23 @@ def nebula_publish(directory: Path, only: list[str], dry_run: bool) -> None:
     save()
 
     failed = []
-    for site, post in POSTERS.items():
-        if site not in sites:
+    for publisher in publishers():
+        name = publisher.name
+        if only and name not in only:
             continue
-        if site in links:
-            print(f"{site}: already posted, {links[site]}")
+        if name in links:
+            print(f"{name}: already posted, {links[name]}")
             continue
         try:
-            url = post(release, torrent_path, dry_run)
+            url = publisher.publish(release, torrent_path, state, dry_run)
         except Exception as ex:
-            print(f"{site}: {ex}", file=sys.stderr)
-            failed.append(site)
+            print(f"{name}: {ex}", file=sys.stderr)
+            failed.append(name)
             continue
         if url:
-            links[site] = url
-            print(f"{site}: {url}")
+            links[name] = url
+            print(f"{name}: {url}")
             save()
-
-    if "oldcastle.moe" in sites:
-        try:
-            add_to_site(
-                release.site_payload(
-                    state["release_date"], list(links.values())
-                ),
-                dry_run,
-            )
-        except subprocess.CalledProcessError:
-            failed.append("oldcastle.moe")
 
     if failed:
         sys.exit(f"failed: {', '.join(failed)}")
@@ -1043,7 +1094,7 @@ def parse_args() -> argparse.Namespace:
     publish.add_argument(
         "--only",
         action="append",
-        choices=SITES,
+        choices=[publisher.name for publisher in publishers()],
         default=[],
         help="post only to this site; can be repeated",
     )
