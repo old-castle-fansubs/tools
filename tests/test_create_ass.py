@@ -59,7 +59,12 @@ def test_creates_from_video_and_previous_episode(
             event("0:00:01.00", "0:00:05.00", "Song", style_name="Opening"),
             event("0:00:06.00", "0:00:07.00", "Dialogue from episode 4."),
             event("0:00:08.00", "0:00:09.00", "Show", actor="[series title]"),
-            info={"Title": "Show - 04", "PlayResY": "480"},
+            info={
+                "Title": "Show - 04",
+                "PlayResY": "480",
+                "Video File": "source/04.mkv",
+                "Audio File": "source/04.mkv",
+            },
             styles=[style("Default"), style("Opening", font="Comic Sans")],
         )
     )
@@ -71,6 +76,8 @@ def test_creates_from_video_and_previous_episode(
     out.write_text(capsys.readouterr().out)
     result = read_ass(out)
     assert result.script_info["Video File"] == str(video)
+    assert result.script_info["Audio File"] == str(video)
+    assert "Title" not in result.script_info
     assert result.script_info["PlayResY"] == "480"
     assert [s.name for s in result.styles] == ["Default", "Opening"]
     assert [(e.actor, e.start, e.text) for e in result.events] == [

@@ -15,7 +15,8 @@ as the previous episode:
     create-ass source/05.mkv en-04.ass > en-05.ass
 
 The video becomes the Video File and Audio File, and its chapters become
-[chapter] comment lines. The .ass files lend their script info and styles,
+[chapter] comment lines. The .ass files lend their script info (but for
+their own Video File, Audio File and Title) and styles,
 and their song lines (styles starting with opening, ending, op, ed, lyrics
 or karaoke) and lines whose actor starts with "[" ([karaoke], ...).
 
@@ -32,6 +33,9 @@ from subprocess import PIPE, run
 from xml.etree import ElementTree
 
 from ass_parser import AssEvent, AssFile, read_ass, write_ass
+
+# what belongs to the episode an .ass file was made for, not to the series
+EPISODE_INFO = {"Video File", "Audio File", "Title"}
 
 
 def str_to_ms(text: str) -> int:
@@ -136,7 +140,11 @@ def main() -> None:
 
         elif source.suffix in ASS_EXTENSIONS:
             other_ass_file = read_ass(source)
-            ass_file.script_info.update(other_ass_file.script_info.items())
+            ass_file.script_info.update(
+                (key, value)
+                for key, value in other_ass_file.script_info.items()
+                if key not in EPISODE_INFO
+            )
 
             if args.copy_events:
                 for event in other_ass_file.events:
