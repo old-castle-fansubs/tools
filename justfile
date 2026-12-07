@@ -71,6 +71,12 @@ encode *args:
 mux *args:
     @{{ run }} {{ quote(scripts / "mux.py") }} "$@"
 
+# Release on nyaa.si, anidex.info and the site, seeded from frost
+[group('release')]
+[no-cd]
+release *args:
+    @{{ run }} {{ quote(scripts / "release.py") }} "$@"
+
 # Chart the progress of the ongoing projects
 [group('tracking')]
 progress *args:
@@ -92,9 +98,10 @@ typecheck *files:
     status=0
     for file in "${files[@]}"; do
         uv sync --quiet --script "$file"
-        uvx ty check --output-format concise \
-            --python "$(uv python find --script "$file")" "$file" \
-            | grep -v '^All checks passed!$' || true
-        [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+        if ! output=$(uvx ty check --output-format concise \
+            --python "$(uv python find --script "$file")" "$file" 2>&1); then
+            echo "$output"
+            status=1
+        fi
     done
     exit $status
