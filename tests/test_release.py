@@ -329,6 +329,7 @@ def torrent(status: int, done: float, error: int = 0) -> dict[str, Any]:
         "percentDone": done,
         "recheckProgress": 0.5,
         "error": error,
+        "errorString": "broken" if error else "",
     }
 
 
@@ -340,7 +341,7 @@ def test_seed_already_seeding(batch: Path, fake_run: FakeRun) -> None:
     workspace = release.step_torrent(batch)
     transmission = FakeTransmission([torrent(6, 1.0)])
     release.step_seed(workspace, transmission, sleep=lambda _: None)
-    assert transmission.calls == []
+    assert transmission.calls == ["torrent-reannounce"]
     assert rsyncs(fake_run) == []
 
 
@@ -352,7 +353,7 @@ def test_seed_new(batch: Path, fake_run: FakeRun) -> None:
     release.step_seed(workspace, transmission, sleep=lambda _: None)
     assert transmission.calls == ["torrent-add"]
     (rsync,) = rsyncs(fake_run)
-    assert rsync[-2:] == [str(batch), "frost:/volume1/data/torrents/"]
+    assert rsync[-2:] == [str(batch), "frost:/volume1/data/oc/releases/"]
 
 
 def test_seed_incomplete_verifies_again(
@@ -375,8 +376,18 @@ def test_seed_missing_data(batch: Path, fake_run: FakeRun) -> None:
 def test_seed_error(batch: Path, fake_run: FakeRun) -> None:
     workspace = release.step_torrent(batch)
     transmission = FakeTransmission([None, torrent(0, 0.0, error=3)])
-    with pytest.raises(RuntimeError, match="error 3"):
+    with pytest.raises(RuntimeError, match="transmission: broken"):
         release.step_seed(workspace, transmission, sleep=lambda _: None)
+
+
+def test_seed_ignores_tracker_warnings(batch: Path, fake_run: FakeRun) -> None:
+    # nyaa's tracker turns a torrent away until it is posted there
+    workspace = release.step_torrent(batch)
+    transmission = FakeTransmission(
+        [None, torrent(2, 0.5, error=2), torrent(6, 1.0, error=2)]
+    )
+    release.step_seed(workspace, transmission, sleep=lambda _: None)
+    assert transmission.calls == ["torrent-add"]
 
 
 # --- stage --------------------------------------------------------------------
@@ -432,9 +443,19 @@ def test_stage_without_a_time_drops_the_timer(
 # --- publish ------------------------------------------------------------------
 
 
-def test_publish_starts_the_service(batch: Path, fake_run: FakeRun) -> None:
+@pytest.fixture(name="frost", autouse=True)
+def fixture_frost(monkeypatch: pytest.MonkeyPatch) -> FakeTransmission:
+    frost = FakeTransmission([None])
+    monkeypatch.setattr(release, "frost_transmission", lambda: frost)
+    return frost
+
+
+def test_publish_starts_the_service(
+    batch: Path, fake_run: FakeRun, frost: FakeTransmission
+) -> None:
     workspace = release.step_torrent(batch)
     release.step_publish(workspace, only=[], dry_run=False)
+    assert frost.calls == ["torrent-reannounce"]
     script = fake_run.ssh_scripts()[-1]
     assert (
         f"systemctl start oc-release-{workspace.load().id}.service" in script
@@ -442,13 +463,31 @@ def test_publish_starts_the_service(batch: Path, fake_run: FakeRun) -> None:
     assert "not staged" in script
 
 
-def test_publish_only_and_dry_run(batch: Path, fake_run: FakeRun) -> None:
+def test_publish_only_and_dry_run(
+    batch: Path, fake_run: FakeRun, frost: FakeTransmission
+) -> None:
     workspace = release.step_torrent(batch)
     release.step_publish(workspace, only=["nyaa.si"], dry_run=True)
+    assert frost.calls == []
     script = fake_run.ssh_scripts()[-1]
     assert "systemd-run --wait --pipe" in script
     assert "--uid=svc-oldcastle" in script
     assert "--only=nyaa.si --dry-run" in script
+
+
+def test_publish_away_from_frost(
+    batch: Path,
+    fake_run: FakeRun,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unreachable() -> Any:
+        raise ConnectionError("no route to host")
+
+    monkeypatch.setattr(release, "frost_transmission", unreachable)
+    workspace = release.step_torrent(batch)
+    release.step_publish(workspace, only=[], dry_run=False)
+    assert "`release seed" in capsys.readouterr().err
 
 
 def test_publish_failed(batch: Path, fake_run: FakeRun) -> None:

@@ -47,7 +47,9 @@ With --at it also installs oc-release-ID.timer, which survives reboots
 and fires a release missed while nebula was down as soon as it is back;
 staging again moves or, without --at, removes the timer.
 
-publish starts that service and waits for it. What each site has
+publish starts that service and waits for it, then has frost announce
+the torrent again, as nyaa's tracker turns it away until it is posted;
+after a timed publish, run seed for that. What each site has
 accepted is kept in state.json on nebula, so it never posts twice. --only
 limits it to some of the sites and --dry-run prints what it would send.
 Each site is a Publisher in this script; setting enabled = False on one
@@ -92,9 +94,10 @@ TRACKERS = [
 MAX_PIECE_SIZE = 4 * 1024 * 1024
 
 FROST = "frost"
-FROST_DATA_DIR = "/volume1/data/torrents"
+FROST_DATA_DIR = "/volume1/data/oc/releases"
 FROST_RPC_PORT = 9091
-FROST_DOWNLOAD_DIR = "/data/torrents"  # FROST_DATA_DIR inside the container
+FROST_DOWNLOAD_DIR = "/data/oc/releases"  # FROST_DATA_DIR in the container
+TRANSMISSION_LOCAL_ERROR = 3  # 1 and 2 are only tracker warnings
 
 NEBULA = "nebula"
 NEBULA_USER = "svc-oldcastle"
@@ -497,7 +500,13 @@ class Transmission:
         torrents = self.call(
             "torrent-get",
             ids=[info_hash],
-            fields=["status", "percentDone", "recheckProgress", "error"],
+            fields=[
+                "status",
+                "percentDone",
+                "recheckProgress",
+                "error",
+                "errorString",
+            ],
         )["torrents"]
         return torrents[0] if torrents else None
 
@@ -523,7 +532,8 @@ def step_seed(
     transmission = transmission or frost_transmission()
     torrent = transmission.get(release.info_hash)
     if is_seeding(torrent):
-        say("seed: frost is already seeding it")
+        transmission.call("torrent-reannounce", ids=[release.info_hash])
+        say("seed: frost is already seeding it, announced it again")
         return
 
     say(f"seed: copying {release.name} to {FROST}:{FROST_DATA_DIR}")
@@ -554,8 +564,8 @@ def step_seed(
         torrent = transmission.get(release.info_hash)
         if torrent is None:
             raise RuntimeError("transmission lost the torrent")
-        if torrent["error"]:
-            raise RuntimeError(f"transmission: error {torrent['error']}")
+        if torrent["error"] == TRANSMISSION_LOCAL_ERROR:
+            raise RuntimeError(f"transmission: {torrent['errorString']}")
         if is_seeding(torrent):
             say("\rseed: frost is seeding it" + " " * 10)
             return
@@ -699,7 +709,30 @@ def step_stage(workspace: Workspace, at: datetime | None) -> None:
 # --- step: publish ----------------------------------------------------------
 
 
-def step_publish(workspace: Workspace, only: list[str], dry_run: bool) -> None:
+def announce_again(
+    release: Release, transmission: Transmission | None = None
+) -> None:
+    """Have frost announce the release to its trackers now.
+
+    nyaa's tracker refuses a torrent until it is posted there, and frost,
+    which seeded it before, waits a long while before asking again.
+    """
+    try:
+        transmission = transmission or frost_transmission()
+        transmission.call("torrent-reannounce", ids=[release.info_hash])
+    except (OSError, RuntimeError) as ex:
+        say(
+            f"publish: frost did not announce it again ({ex}); "
+            f"`release seed {release.id}` does that"
+        )
+
+
+def step_publish(
+    workspace: Workspace,
+    only: list[str],
+    dry_run: bool,
+    transmission: Transmission | None = None,
+) -> None:
     release = workspace.load()
     arguments = [*(f"--only={site}" for site in only)]
     if dry_run:
@@ -737,7 +770,11 @@ def step_publish(workspace: Workspace, only: list[str], dry_run: bool) -> None:
             f"publish failed; `release status {release.id}` shows what is "
             "left, and the service retries every 15 minutes"
         )
-    say("publish: done" if not dry_run else "publish: dry run done")
+    if dry_run:
+        say("publish: dry run done")
+        return
+    announce_again(release, transmission)
+    say("publish: done")
 
 
 # --- nebula, as svc-oldcastle -------------------------------------------
