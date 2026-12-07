@@ -1,3 +1,4 @@
+import io
 import json
 import subprocess
 from datetime import datetime
@@ -728,6 +729,7 @@ def test_prepare_now(batch: Path, steps: list[Any]) -> None:
 def test_prepare_declined(
     batch: Path, steps: list[Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _: "n")
     release.prepare(batch, None, until="publish", yes=False)
     assert steps == ["check", "seed"]
@@ -739,3 +741,57 @@ def test_cancel_script() -> None:
     assert "rm -rf /srv/oldcastle/releases/30fc302b" in script
     with pytest.raises(ValueError):
         release.cancel_script("../etc")
+
+
+# --- errors -------------------------------------------------------------------
+
+
+def test_confirm_without_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    with pytest.raises(RuntimeError, match="pass -y"):
+        release.confirm("Publish it now?", yes=False)
+    assert release.confirm("Publish it now?", yes=True)
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (RuntimeError("the site refuses the release"), "release: the site"),
+        (ValueError("bad --at"), "release: bad --at"),
+        (FileNotFoundError("no such file"), "release: no such file"),
+        (
+            subprocess.CalledProcessError(1, ["rsync", "a b"]),
+            "release: rsync 'a b' failed",
+        ),
+        (KeyboardInterrupt(), "release: interrupted"),
+    ],
+)
+def test_errors_end_in_one_line(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException, message: str
+) -> None:
+    def fail(_args: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(release, "run_mode", fail)
+    monkeypatch.setattr("sys.argv", ["release", "list"])
+    with pytest.raises(SystemExit) as exit_info:
+        release.main()
+    assert str(exit_info.value.code).startswith(message)
+
+
+def test_bugs_still_show_a_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(_args: Any) -> None:
+        raise KeyError("bug")
+
+    monkeypatch.setattr(release, "run_mode", fail)
+    monkeypatch.setattr("sys.argv", ["release", "list"])
+    with pytest.raises(KeyError):
+        release.main()
+
+
+def test_restaging_keeps_what_was_published(batch: Path) -> None:
+    made = release.read_release(batch)
+    script = release.stage_script(made, "/tmp/staging", None)
+    target = f"/srv/oldcastle/releases/{made.id}"
+    assert "state.json" not in script
+    assert f"rm -rf {target}" not in script

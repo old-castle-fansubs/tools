@@ -1028,6 +1028,8 @@ def cancel(target: str) -> None:
 def confirm(question: str, yes: bool) -> bool:
     if yes:
         return True
+    if not sys.stdin.isatty():
+        raise RuntimeError(f"{question} Not asked without a terminal; pass -y")
     return input(f"{question} [y/N] ").strip().lower() == "y"
 
 
@@ -1135,7 +1137,17 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    args = parse_args()
+    try:
+        run_mode(parse_args())
+    except KeyboardInterrupt:
+        sys.exit("release: interrupted")
+    except subprocess.CalledProcessError as ex:
+        sys.exit(f"release: {shlex.join(map(str, ex.cmd))} failed")
+    except (RuntimeError, ValueError, OSError) as ex:
+        sys.exit(f"release: {ex}")
+
+
+def run_mode(args: argparse.Namespace) -> None:
     now = datetime.now(TZ)
     match args.mode:
         case "torrent":
