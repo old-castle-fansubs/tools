@@ -1,6 +1,12 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["ass-parser>=1,<2", "ass-tag-parser>=2.4,<3"]
+# dependencies = [
+#     "ass-parser==1.0",
+#     "ass-tag-parser==2.4.1",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Print the dialogue of .ass files as plain text, for spell checking.
 

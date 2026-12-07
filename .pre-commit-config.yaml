@@ -1,16 +1,16 @@
 # Run by prek (https://github.com/j178/prek): `prek install` once, or
-# `just lint` by hand.
+# `just lint` by hand. Every tool is pinned to an exact version.
 repos:
   - repo: local
     hooks:
       - id: ruff-check
         name: ruff check
-        entry: uvx ruff check --fix
+        entry: uvx ruff@0.17.6 check --fix
         language: system
         types: [python]
       - id: ruff-format
         name: ruff format
-        entry: uvx ruff format
+        entry: uvx ruff@0.17.6 format
         language: system
         types: [python]
       - id: ty
@@ -18,3 +18,10 @@ repos:
         entry: just typecheck
         language: system
         types: [python]
+        files: ^scripts/
+      - id: uv-pins
+        name: Pin the dependencies of uv scripts
+        entry: python3 bin/check-uv-pins
+        language: system
+        types: [python]
+        files: ^scripts/

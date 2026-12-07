@@ -1,6 +1,11 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["colorama"]
+# dependencies = [
+#     "colorama==0.4.6",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Chart the progress of the ongoing projects.
 

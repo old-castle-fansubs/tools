@@ -1,6 +1,12 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["ass-parser>=1,<2", "gitpython"]
+# dependencies = [
+#     "ass-parser==1.0",
+#     "gitpython==3.2.1",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Compare .ass files line by line, ready to paste as an errata list.
 

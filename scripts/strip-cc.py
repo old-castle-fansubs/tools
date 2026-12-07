@@ -1,6 +1,12 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["ass-tag-parser>=2.4,<3", "pysubs2>=1.3.1"]
+# dependencies = [
+#     "ass-tag-parser==2.4.1",
+#     "pysubs2==1.9.1",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Print the dialogue of Japanese closed captions as plain text.
 

@@ -1,6 +1,14 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["ass-parser>=1,<2", "numpy", "pillow", "pytesseract"]
+# dependencies = [
+#     "ass-parser==1.0",
+#     "numpy==2.5.5",
+#     "pillow==13.0.0",
+#     "pytesseract==0.3.13",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """OCR DVD subtitles (VobSub .idx/.sub) into an .ass file.
 

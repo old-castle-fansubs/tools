@@ -1,6 +1,11 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["ass-parser>=1,<2"]
+# dependencies = [
+#     "ass-parser==1.0",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Start an .ass file for a new episode and print it to stdout.
 

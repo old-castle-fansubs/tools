@@ -1,6 +1,13 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["ass-tag-parser>=2.4,<3", "fonttools", "pysubs2>=1.3.1"]
+# dependencies = [
+#     "ass-tag-parser==2.4.1",
+#     "fonttools==4.68.0",
+#     "pysubs2==1.9.1",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Mux an episode into a release, run from the episode's directory.
 

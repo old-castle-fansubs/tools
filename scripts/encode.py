@@ -1,6 +1,11 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["humanfriendly"]
+# dependencies = [
+#     "humanfriendly==10.0",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Encode an episode's source video to a target file size.
 

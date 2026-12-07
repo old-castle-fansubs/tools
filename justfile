@@ -82,10 +82,10 @@ release *args:
 progress *args:
     @{{ run }} {{ quote(scripts / "progress.py") }} "$@"
 
-# Run ruff and ty over the scripts
+# Run ruff, ty and the pin check over the scripts
 [group('dev')]
 lint:
-    @prek run --all-files
+    @uvx prek@0.2.24 run --all-files
 
 # Type-check scripts (default: all), each in its own uv environment
 [group('dev')]
@@ -98,7 +98,7 @@ typecheck *files:
     status=0
     for file in "${files[@]}"; do
         uv sync --quiet --script "$file"
-        if ! output=$(uvx ty check --output-format concise \
+        if ! output=$(uvx ty@1.2.0 check --output-format concise \
             --python "$(uv python find --script "$file")" "$file" 2>&1); then
             echo "$output"
             status=1

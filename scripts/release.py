@@ -1,11 +1,14 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
-#     "ass-parser>=1,<2",
-#     "ass-tag-parser>=2.4,<3",
-#     "requests",
-#     "torf>=4",
+#     "ass-parser==1.0",
+#     "ass-tag-parser==2.4.1",
+#     "requests==2.34.2",
+#     "torf==4.3.1",
 # ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Release a file or a batch directory on nyaa.si, anidex.info and the site.
 
