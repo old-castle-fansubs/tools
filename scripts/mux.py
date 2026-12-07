@@ -22,13 +22,14 @@ Chapters come from [chapter] lines in the subtitles, one title per
 language. A title starting with "#" is left out and one starting with "$"
 becomes a hidden chapter.
 
-The output is "[Group] Title [CRC32].mkv": Group from the subtitles' Group
-field (default OldCastle), Title from the English subtitles (the Polish
-ones if there are none). The CRC32 comes from the inputs, the version and
-the episode number, and the file is patched to match it, so remuxing the
-same inputs gives the same name.
+The output is "[Group] Title [CRC32].mkv", or "[Group] Title - 05v2
+[CRC32].mkv" from version 2 on: Group from the subtitles' Group field
+(default OldCastle), Title from the English subtitles (the Polish ones if
+there are none) and CRC32 the checksum of the file. mkvmerge runs in its
+deterministic mode, so remuxing the same inputs gives the same file and
+the same name.
 
-Needs mkvtoolnix, ffprobe and crcmanip.
+Needs mkvtoolnix and ffprobe.
 """
 
 import argparse
@@ -41,7 +42,7 @@ import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, cast
+from typing import Any, cast
 
 import ass_tag_parser
 import fontTools.ttLib as font_tools
@@ -232,6 +233,8 @@ def mux(
 ) -> None:
     mux_args = [
         "mkvmerge",
+        "--deterministic",
+        title,
         "--title",
         title,
         "-o",
@@ -245,7 +248,7 @@ def mux(
     if chapters_path:
         mux_args.extend(["--chapters", str(chapters_path)])
 
-    for font_path in font_paths:
+    for font_path in sorted(font_paths):
         mux_args.extend(
             [
                 "--attachment-mime-type",
@@ -336,18 +339,6 @@ def create_chapters_file(chapters: Iterable[Chapter]) -> Path | None:
         handle.write("\t</EditionEntry>\n")
         handle.write("</Chapters>")
     return chapters_path
-
-
-def change_crc(path: Path, checksum: int) -> None:
-    tmp_path = Path("tmp.dat")
-    status = subprocess.run(
-        ["crcmanip", "patch", path, "-o", tmp_path, f"{checksum:08x}"],
-        check=True,
-    )
-    if status.returncode != 0:
-        raise RuntimeError("Error while patching CRC")
-    path.unlink()
-    tmp_path.rename(path)
 
 
 def bold_to_weight(value: int | bool) -> int:
@@ -464,34 +455,19 @@ def filter_fonts(
     return ret
 
 
-def get_incremental_crc32(handle: IO[bytes]) -> int:
-    ret = 0
-    chunk = handle.read(1024)
-    if len(chunk):
-        ret = zlib.crc32(chunk)
-        while True:
-            chunk = handle.read(1024)
-            if len(chunk) > 0:
-                ret = zlib.crc32(chunk, ret)
-            else:
-                break
-    ret &= 0xFFFFFFFF
-    return ret
-
-
-def get_checksum(version: int, episode: int, paths: Iterable[Path]) -> int:
+def get_crc32(path: Path) -> int:
     checksum = 0
-    for path in sorted(paths):
-        with path.open("rb") as handle:
-            path_checksum = get_incremental_crc32(handle)
-        print(f"{path_checksum:08X} {path}")
-        checksum ^= path_checksum & 0xFFFF0000
-    checksum |= version << 12
-    try:
-        checksum |= int(episode)
-    except ValueError:
-        pass
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            checksum = zlib.crc32(chunk, checksum)
     return checksum
+
+
+def get_file_name(group: str, title: str, version: int, crc32: int) -> str:
+    if version > 1:
+        # "Title - 05v2", or "Title v2" for a title without an episode
+        title += f"v{version}" if title[-1:].isdigit() else f" v{version}"
+    return f"[{group}] {title} [{crc32:08X}].mkv"
 
 
 @contextlib.contextmanager
@@ -584,18 +560,7 @@ def main() -> None:
         pol_subs = [sub for sub in subs if sub.language == "pol"]
         title = single(map(get_title, eng_subs if len(eng_subs) else pol_subs))
 
-    with header("Computing target checksum"):
-        all_paths: set[Path] = (
-            set([sub.path for sub in subs] + [video.path]) | source_font_paths
-        )
-        if temp_chapters_path:
-            all_paths.add(temp_chapters_path)
-
-        checksum = get_checksum(version, episode, all_paths)
-        target_video_path = Path(
-            f"[{group_name}] {title} [{checksum:08X}].mkv"
-        )
-
+    muxed_path = Path(f"[{group_name}] {title}.muxing.mkv")
     with header("Muxing"):
         mux(
             str(title),
@@ -603,13 +568,17 @@ def main() -> None:
             subs,
             temp_chapters_path,
             source_font_paths,
-            target_video_path,
+            muxed_path,
         )
         if temp_chapters_path and temp_chapters_path.exists():
             temp_chapters_path.unlink()
 
-    with header("Adjusting output CRC32"):
-        change_crc(target_video_path, checksum)
+    with header("Naming"):
+        target_path = Path(
+            get_file_name(group_name, title, version, get_crc32(muxed_path))
+        )
+        muxed_path.rename(target_path)
+        print(target_path)
 
 
 if __name__ == "__main__":

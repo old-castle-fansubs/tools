@@ -108,19 +108,24 @@ def test_used_font_styles(tmp_path: Path) -> None:
     }
 
 
-def test_checksum_encodes_version_and_episode(tmp_path: Path) -> None:
-    paths = []
-    for name in ["a", "b"]:
-        path = tmp_path / name
-        path.write_bytes(name.encode() * 100)
-        paths.append(path)
-    checksum = mux.get_checksum(2, "05", paths)
-    expected_high = (
-        zlib.crc32(b"a" * 100) & 0xFFFF0000
-        ^ zlib.crc32(b"b" * 100) & 0xFFFF0000
-    )
-    assert checksum & 0xFFFF0000 == expected_high
-    assert f"{checksum:08X}"[4:] == "2005"
+def test_crc32(tmp_path: Path) -> None:
+    path = tmp_path / "a.mkv"
+    data = bytes(range(256)) * 10_000  # more than one chunk
+    path.write_bytes(data)
+    assert mux.get_crc32(path) == zlib.crc32(data)
+
+
+@pytest.mark.parametrize(
+    ("title", "version", "name"),
+    [
+        ("Show - 05", 1, "[OldCastle] Show - 05 [0012ABCD].mkv"),
+        ("Show - 05", 2, "[OldCastle] Show - 05v2 [0012ABCD].mkv"),
+        ("Movie", 1, "[OldCastle] Movie [0012ABCD].mkv"),
+        ("Movie", 3, "[OldCastle] Movie v3 [0012ABCD].mkv"),
+    ],
+)
+def test_file_name(title: str, version: int, name: str) -> None:
+    assert mux.get_file_name("OldCastle", title, version, 0x12ABCD) == name
 
 
 @pytest.mark.parametrize(
