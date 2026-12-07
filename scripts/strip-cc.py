@@ -1,4 +1,14 @@
-#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["ass-tag-parser>=2.4,<3", "pysubs2>=1.3.1"]
+# ///
+"""Print the dialogue of Japanese closed captions as plain text.
+
+Reads an .ass file (or stdin with -) and prints one line of dialogue per
+line, without furigana (the "rubi" style), speaker names in parentheses,
+continuation arrows, other caption marks and spaces.
+"""
+
 import argparse
 import re
 import sys
@@ -9,8 +19,11 @@ from pysubs2 import SSAFile
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("file", default="-")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("file", help="the .ass file, or - for stdin")
     return parser.parse_args()
 
 

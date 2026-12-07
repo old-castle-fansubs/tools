@@ -1,23 +1,64 @@
-#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["ass-parser>=1,<2"]
+# ///
+"""Start an .ass file for a new episode and print it to stdout.
+
+Pass the episode's video and any finished .ass files to borrow from, such
+as the previous episode:
+
+    create-ass source/05.mkv en-04.ass > en-05.ass
+
+The video becomes the Video File and Audio File, and its chapters become
+[chapter] comment lines. The .ass files lend their script info and styles,
+and their song lines (styles starting with opening, ending, op, ed, lyrics
+or karaoke) and lines whose actor starts with "[" ([karaoke], ...).
+
+Needs mkvtoolnix.
+"""
+
 import argparse
+import re
 import sys
 from collections.abc import Iterable
 from copy import copy
 from pathlib import Path
 from subprocess import PIPE, run
+from xml.etree import ElementTree
 
-import lxml.etree
 from ass_parser import AssEvent, AssFile, read_ass, write_ass
 
-from oc_tools.util import str_to_ms, wrap_exceptions
+
+def str_to_ms(text: str) -> int:
+    """Convert `[-][HH:]MM:SS.mmm[...]` to milliseconds."""
+    match = re.fullmatch(
+        r"(?P<sign>[+-])?(?:(?P<h>\d+):)?(?P<m>\d\d):(?P<s>\d\d)"
+        r"\.(?P<ms>\d\d\d)\d*",
+        text.strip(),
+    )
+    if not match:
+        raise ValueError(f'invalid time format: "{text}"')
+    ret = (
+        (int(match["h"] or 0) * 60 + int(match["m"])) * 60 + int(match["s"])
+    ) * 1000 + int(match["ms"])
+    return -ret if match["sign"] == "-" else ret
+
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4"}
 ASS_EXTENSIONS = {".ass"}
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("source", type=Path, nargs="+")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "source",
+        type=Path,
+        nargs="+",
+        help="the video and .ass files to start from",
+    )
     parser.add_argument(
         "-C",
         "--no-chapters",
@@ -50,17 +91,16 @@ def extract_chapters(source_path: Path) -> Iterable[AssEvent]:
         return
 
     try:
-        xml = lxml.etree.XML(out)
-    except lxml.etree.XMLSyntaxError:
+        xml = ElementTree.fromstring(out)
+    except ElementTree.ParseError:
         print(
             f'Warning: no chapters found in "{source_path}"', file=sys.stderr
         )
         return
 
-    for chapter_atom in xml.xpath("//ChapterAtom"):
-        title = chapter_atom.xpath("string(.//ChapterString)")
-        start = chapter_atom.xpath("string(.//ChapterTimeStart)")
-        _end = chapter_atom.xpath("string(.//ChapterTimeEnd)")
+    for chapter_atom in xml.iter("ChapterAtom"):
+        title = chapter_atom.findtext(".//ChapterString", "")
+        start = chapter_atom.findtext(".//ChapterTimeStart", "")
         yield AssEvent(
             start=str_to_ms(start),
             end=str_to_ms(start),
@@ -70,7 +110,6 @@ def extract_chapters(source_path: Path) -> Iterable[AssEvent]:
         )
 
 
-@wrap_exceptions
 def main() -> None:
     args = parse_args()
 

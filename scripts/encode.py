@@ -1,4 +1,16 @@
-#!/usr/bin/python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["humanfriendly"]
+# ///
+"""Encode an episode's source video to a target file size.
+
+Reads source/EP-src.* and writes source/EP.mkv: two-pass x264 (preset slow,
+tune animation) with 128 kbit/s AAC audio, the video bitrate picked so the
+file comes out at --target-size.
+
+Needs ffmpeg and ffprobe.
+"""
+
 import argparse
 import subprocess
 from dataclasses import dataclass
@@ -22,17 +34,30 @@ class CropArea:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("ep")
-    parser.add_argument("--test", action="store_true")
-    parser.add_argument("--crop", type=CropArea.from_string)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("ep", help="episode, as in source/EP-src.*")
+    parser.add_argument(
+        "--test", action="store_true", help="encode only the first minute"
+    )
+    parser.add_argument(
+        "--crop",
+        type=CropArea.from_string,
+        metavar="W:H:X:Y",
+        help="crop area, from detect-crop",
+    )
     parser.add_argument(
         "-t",
         "--target-size",
         required=True,
         type=lambda x: humanfriendly.parse_size(x, binary=True),
+        help="file size to aim for, e.g. 350M",
     )
-    parser.add_argument("-f", "--force", action="store_true")
+    parser.add_argument(
+        "-f", "--force", action="store_true", help="overwrite source/EP.mkv"
+    )
     return parser.parse_args()
 
 

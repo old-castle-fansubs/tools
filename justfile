@@ -1,0 +1,100 @@
+# OldCastle fansub tools. Each one is a script in scripts/ that carries its
+# own dependencies, run with uv in the directory you call it from.
+# `just <tool> --help` explains a tool.
+
+set positional-arguments
+
+scripts := justfile_directory() / "scripts"
+run := "uv run --quiet --script"
+
+[private]
+default:
+    @just --justfile {{ quote(justfile()) }} --list --unsorted
+
+# Compare .ass files, commits or directories as an errata list
+[group('subs')]
+[no-cd]
+ass-diff *args:
+    @{{ run }} {{ quote(scripts / "ass-diff.py") }} "$@"
+
+# Start an .ass file from a video and finished episodes
+[group('subs')]
+[no-cd]
+create-ass *args:
+    @{{ run }} {{ quote(scripts / "create-ass.py") }} "$@"
+
+# Start a translation from subtitles finished in another language
+[group('subs')]
+[no-cd]
+copy-ass-for-tl *args:
+    @{{ run }} {{ quote(scripts / "copy-ass-for-tl.py") }} "$@"
+
+# Pull subtitles or attachments out of a .mkv
+[group('subs')]
+[no-cd]
+extract-ass *args:
+    @{{ run }} {{ quote(scripts / "extract-ass.py") }} "$@"
+
+# Print the dialogue of .ass files as plain text
+[group('subs')]
+[no-cd]
+plain-text *args:
+    @{{ run }} {{ quote(scripts / "plain-text.py") }} "$@"
+
+# Print Japanese closed captions as plain dialogue
+[group('subs')]
+[no-cd]
+strip-cc *args:
+    @{{ run }} {{ quote(scripts / "strip-cc.py") }} "$@"
+
+# OCR DVD subtitles into an .ass file
+[group('subs')]
+[no-cd]
+vobsub *args:
+    @{{ run }} {{ quote(scripts / "vobsub.py") }} "$@"
+
+# Print the crop area of an episode's source video
+[group('video')]
+[no-cd]
+detect-crop *args:
+    @{{ run }} {{ quote(scripts / "detect-crop.py") }} "$@"
+
+# Encode an episode's source video to a target size
+[group('video')]
+[no-cd]
+encode *args:
+    @{{ run }} {{ quote(scripts / "encode.py") }} "$@"
+
+# Mux an episode into a release .mkv
+[group('release')]
+[no-cd]
+mux *args:
+    @{{ run }} {{ quote(scripts / "mux.py") }} "$@"
+
+# Chart the progress of the ongoing projects
+[group('tracking')]
+progress *args:
+    @{{ run }} {{ quote(scripts / "progress.py") }} "$@"
+
+# Run ruff and ty over the scripts
+[group('dev')]
+lint:
+    @prek run --all-files
+
+# Type-check scripts (default: all), each in its own uv environment
+[group('dev')]
+typecheck *files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{ quote(justfile_directory()) }}
+    files=("$@")
+    [ ${#files[@]} -gt 0 ] || files=(scripts/*.py)
+    status=0
+    for file in "${files[@]}"; do
+        uv sync --quiet --script "$file"
+        uvx ty check --output-format concise \
+            --python "$(uv python find --script "$file")" "$file" \
+            | grep -v '^All checks passed!$' || true
+        [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+    done
+    exit $status

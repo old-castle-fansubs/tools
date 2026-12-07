@@ -1,38 +1,52 @@
-#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["ass-parser>=1,<2"]
+# ///
+"""Start a translation from subtitles finished in another language.
+
+This is how a new English translation starts from the finished Polish
+subtitles (it works the other way round too). Give it the episodes to
+translate and a base pair: one episode already done in both languages.
+
+    copy-ass-for-tl pl-02.ass pl-03.ass -b pl-01.ass en-01.ass
+
+For each file this writes en-NN.ass next to it, with the same styles and
+timing and the Title and Language of the translated base. Lines whose actor
+is [chapter], [karaoke] or [series title] are translated the way the base
+pair does it (matched in order), and every other line is emptied with its
+original text kept in the line's note, for the translator to work from.
+
+Files must be named LANG-EP.ass; the order of the base pair doesn't matter.
+"""
+
 import argparse
 import re
-import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from copy import copy
 from pathlib import Path
-from subprocess import PIPE, run
 
 import ass_parser
-import lxml.etree
-
-from oc_tools.util import str_to_ms, wrap_exceptions
 
 ASS_EXTENSIONS = {".ass"}
 
 
-def parse_language(language: str) -> str:
-    if not re.fullmatch(r"\w+-\w+", language):
-        raise ValueError("language: expected lang-locale format (e.g. en-us)")
-    return language
-
-
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("source", type=Path, nargs="+")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "source", type=Path, nargs="+", help="episodes to translate"
+    )
     parser.add_argument(
         "-b",
         "--base",
         type=Path,
-        help="base pair of translated and untranslated file to guess karaoke and chapters from",
+        metavar=("BASE", "BASE"),
+        help="one episode in both languages, in any order",
         required=True,
         nargs=2,
     )
-    parser.add_argument("-l", "--language", type=parse_language)
     return parser.parse_args()
 
 
@@ -94,7 +108,7 @@ def create_event_map(
     src_events = [event for event in src_ass_file.events if key(event)]
     dst_events = [event for event in dst_ass_file.events if key(event)]
     mapping: dict[str, str] = {}
-    for src_event, dst_event in zip(src_events, dst_events):
+    for src_event, dst_event in zip(src_events, dst_events, strict=False):
         mapping[src_event.text] = dst_event.text
     return mapping
 
@@ -131,7 +145,7 @@ def create_series_title_map(
     )
 
 
-def get_meta_override(ass_file: ass_parser.AssEvent) -> dict[str, str]:
+def get_meta_override(ass_file: ass_parser.AssFile) -> dict[str, str]:
     meta_to_copy = ["Title", "Language"]
     mapping: dict[str, str] = {}
     for key in meta_to_copy:
@@ -152,7 +166,6 @@ def get_ep_number_from_path(path: Path) -> str:
     return match.group(1)
 
 
-@wrap_exceptions
 def main() -> None:
     args = parse_args()
 

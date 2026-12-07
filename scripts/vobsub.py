@@ -1,4 +1,15 @@
-#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["ass-parser>=1,<2", "numpy", "pillow", "pytesseract"]
+# ///
+"""OCR DVD subtitles (VobSub .idx/.sub) into an .ass file.
+
+Decodes every subtitle picture and reads it with Tesseract, so the result
+needs proofreading. Pass either file of the pair.
+
+Needs tesseract.
+"""
+
 import argparse
 import io
 import logging
@@ -18,11 +29,29 @@ logger = logging.getLogger(__file__)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("source", type=Path)
-    parser.add_argument("-o", "--output-ass", type=Path, required=True)
-    parser.add_argument("-O", "--output-dir", type=Path)
-    parser.add_argument("--invert", action="store_true")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("source", type=Path, help="the .idx or .sub file")
+    parser.add_argument(
+        "-o",
+        "--output-ass",
+        type=Path,
+        required=True,
+        help="the .ass to write",
+    )
+    parser.add_argument(
+        "-O",
+        "--output-dir",
+        type=Path,
+        help="also save every subtitle picture as a PNG here",
+    )
+    parser.add_argument(
+        "--invert",
+        action="store_true",
+        help="swap two palette colours, for subtitles that OCR badly",
+    )
     return parser.parse_args()
 
 
@@ -57,9 +86,9 @@ class SubsIndex:
     # align: ... = None
     time_offset: int | None = None
     forced_subs: bool | None = None
-    palette: list[Color] | None = field(default_factory=list)
+    palette: list[Color] = field(default_factory=list)
     lang_idx: int | None = None
-    items: list[SubsIndexItem] | None = field(default_factory=list)
+    items: list[SubsIndexItem] = field(default_factory=list)
 
 
 def vobsub_bool(value: str) -> bool:
@@ -71,12 +100,12 @@ def vobsub_bool(value: str) -> bool:
     raise ValueError(f"unknown boolean value: {value}")
 
 
-def vobsub_int(value: str) -> bool:
+def vobsub_int(value: str) -> int:
     value = value.strip()
     return int(value)
 
 
-def vobsub_float(value: str) -> bool:
+def vobsub_float(value: str) -> float:
     value = value.strip()
     if value.endswith("%"):
         return float(value[:-1]) / 100
@@ -86,7 +115,7 @@ def vobsub_float(value: str) -> bool:
 def vobsub_color(value: str) -> Color:
     value = value.strip()
     match = re.match(
-        r"([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})", value, flags=re.I
+        r"([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})", value, flags=re.IGNORECASE
     )
     if not match:
         raise ValueError(f"unknown color value: {value}")
@@ -152,7 +181,7 @@ def analyze_idx(path: Path) -> SubsIndex:
             match = re.match(
                 r"(\d{2}):(\d{2}):(\d{2}):(\d{3}), filepos: ([0-9a-f]+)",
                 value,
-                flags=re.I,
+                flags=re.IGNORECASE,
             )
             if not match:
                 raise ValueError(f"invalid idx item: {value}")
@@ -208,7 +237,7 @@ def decode_vobsub_line(
     src: bytes,
     src_ofs: int,
     src_len: int,
-    trg: bytes,
+    trg: np.ndarray,
     trg_ofs: int,
     width: int,
     max_pixels: int,
@@ -271,7 +300,7 @@ def decode_vobsub_line(
         col = tmp & 0x3
         sum_pixels += length
 
-        for i in range(length):
+        for _ in range(length):
             trg[trg_ofs + x] = col
             x += 1
             if x >= width:
@@ -292,7 +321,7 @@ def decode_vobsub_picture(
     rle_buffer_found = 0
     ctrl_size = -1
     ctrl_header_copied = 0
-    ctrl_header = None
+    ctrl_header = io.BytesIO()
     length = 0
     pack_header_size = 0
     first_pack_found = False
@@ -330,7 +359,7 @@ def decode_vobsub_picture(
         # if packet_stream_id != stream_id:
         #     # packet doesn't belong to stream -> skip
         #     if next_ofs % 0x800 != 0:
-        #         ofs = (next_ofs / 0x800 + 1) * 0x800
+        #         ofs = (next_ofs // 0x800 + 1) * 0x800
         #         logger.warning(
         #             "Offset to next fragment is invalid. Fixed to: {ofs:08x}"
         #         )
@@ -371,8 +400,7 @@ def decode_vobsub_picture(
 
         # check if control header is (partly) in this packet
         diff = next_ofs - ctrl_ofs - ctrl_header_copied
-        if diff < 0:
-            diff = 0
+        diff = max(diff, 0)
         copied = ctrl_header_copied
         for i in range(diff):
             if ctrl_header_copied < ctrl_size:
@@ -386,7 +414,7 @@ def decode_vobsub_picture(
         rle_buffer_found += rle_fragments[-1][1]
 
         if ctrl_header_copied != ctrl_size and (next_ofs % 0x800 != 0):
-            ofs = (next_ofs / 0x800 + 1) * 0x800
+            ofs = (next_ofs // 0x800 + 1) * 0x800
             logger.warning(
                 f"Offset to next fragment is invalid. Fixed to: {ofs:08x}"
             )
@@ -398,7 +426,7 @@ def decode_vobsub_picture(
         logger.warning("Control buffer size inconsistent")
         # fill rest of buffer with break command to avoid wrong detection of
         # forced caption (0x00)
-        for i in range(ctrl_size - ctrl_header_copied):
+        for _ in range(ctrl_size - ctrl_header_copied):
             ctrl_header.write(bytes([0xFF]))
 
     if rle_buffer_found != rle_size:
@@ -427,10 +455,7 @@ def decode_vobsub_picture(
         ctrl_header_handle.seek(index)
         cmd = ctrl_header_handle.read_u8()
         index += 1
-        if cmd == 0:  # forced (?)
-            pass
-
-        elif cmd == 1:  # start display
+        if cmd == 0 or cmd == 1:  # forced (?)
             pass
 
         elif cmd == 3:  # palette info
@@ -553,7 +578,9 @@ def decode_vobsub_picture(
     if alpha_sum == 0:
         logger.warning("Invisible caption due to zero alpha")
 
-    if width > idx.width or height > idx.height:
+    if (idx.width and width > idx.width) or (
+        idx.height and height > idx.height
+    ):
         logger.warning(
             f"Subpicture too large: {width}x{height} > {idx.width}x{idx.height}"
         )
@@ -634,6 +661,8 @@ def main() -> None:
     elif args.source.suffix == ".sub":
         sub_path = args.source
         idx_path = sub_path.with_suffix(".idx")
+    else:
+        raise ValueError(f"{args.source} is not an .idx or .sub file")
 
     for path in [idx_path, sub_path]:
         if not path.exists():
@@ -653,7 +682,7 @@ def main() -> None:
             if args.output_dir:
                 image_path = (
                     args.output_dir.expanduser()
-                    / f"{sub_path.stem}-{i+1:04d}.png"
+                    / f"{sub_path.stem}-{i + 1:04d}.png"
                 )
                 image_path.parent.mkdir(exist_ok=True, parents=True)
                 image.save(image_path)
@@ -661,8 +690,8 @@ def main() -> None:
 
             ass_file.events.append(
                 AssEvent(
-                    start=item.timestamp.total_seconds() * 1000,
-                    end=item.timestamp.total_seconds() * 1000 + delay,
+                    start=round(item.timestamp.total_seconds() * 1000),
+                    end=round(item.timestamp.total_seconds() * 1000) + delay,
                     text=text.replace("\n", r"\N"),
                 )
             )

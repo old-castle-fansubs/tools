@@ -1,12 +1,20 @@
+# Run by prek (https://github.com/j178/prek): `prek install` once, or
+# `just lint` by hand.
 repos:
-
-- repo: https://github.com/pycqa/isort
-  rev: 5.9.2
-  hooks:
-  - id: isort
-    additional_dependencies: [toml]
-- repo: https://github.com/psf/black
-  rev: 21.6b0
-  hooks:
-  - id: black
-
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uvx ruff check --fix
+        language: system
+        types: [python]
+      - id: ruff-format
+        name: ruff format
+        entry: uvx ruff format
+        language: system
+        types: [python]
+      - id: ty
+        name: ty check
+        entry: just typecheck
+        language: system
+        types: [python]

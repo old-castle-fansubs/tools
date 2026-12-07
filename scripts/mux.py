@@ -1,7 +1,33 @@
-#!/usr/bin/python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["ass-tag-parser>=2.4,<3", "fonttools", "pysubs2>=1.3.1"]
+# ///
+"""Mux an episode into a release, run from the episode's directory.
+
+    mux 05 -v 2
+
+Picks up source/EP.* as the video and every file here named EP, EP-* or
+*-EP as a subtitle track: English first, then Polish, then the rest by
+language. The fonts the subtitles use are attached, looked up in
+$XDG_CONFIG_HOME/oc-fonts, ~/.local/share/fonts and /usr/share/fonts/{TTF,OTF}.
+
+Chapters come from [chapter] lines in the subtitles, one title per
+language. A title starting with "#" is left out and one starting with "$"
+becomes a hidden chapter.
+
+The output is "[Group] Title [CRC32].mkv": Group from the subtitles' Group
+field (default OldCastle), Title from the English subtitles (the Polish
+ones if there are none). The CRC32 comes from the inputs, the version and
+the episode number, and the file is patched to match it, so remuxing the
+same inputs gives the same name.
+
+Needs mkvtoolnix, ffprobe and crcmanip.
+"""
+
 import argparse
 import contextlib
 import itertools
+import os
 import shelve
 import subprocess
 import zlib
@@ -13,7 +39,6 @@ from typing import IO, Any, cast
 import ass_tag_parser
 import fontTools.ttLib as font_tools
 import pysubs2
-import xdg
 
 
 def ms_to_str(ms: int) -> str:
@@ -24,7 +49,7 @@ def pairwise(source: Iterable[Any]) -> Iterable[Any]:
     "s -> (s0,s1), (s1,s2), (s2, s3), ..."
     a, b = itertools.tee(source)
     next(b, None)
-    return zip(a, b)
+    return zip(a, b, strict=False)
 
 
 TT_NAME_ID_FONT_FAMILY = 1
@@ -32,9 +57,14 @@ TT_NAME_ID_FULL_NAME = 4
 TT_NAME_ID_TYPOGRAPHIC_FAMILY = 16
 TT_PLATFORM_MICROSOFT = 3
 
-SHELVE_PATH = Path(xdg.XDG_CACHE_HOME) / "oc-tools.dat"
+
+def xdg_dir(name: str, default: str) -> Path:
+    return Path(os.environ.get(name) or Path.home() / default)
+
+
+SHELVE_PATH = xdg_dir("XDG_CACHE_HOME", ".cache") / "oc-tools.dat"
 FONT_DIRS = [
-    Path(xdg.XDG_CONFIG_HOME) / "oc-fonts",
+    xdg_dir("XDG_CONFIG_HOME", ".config") / "oc-fonts",
     Path("~/.local/share/fonts").expanduser(),
     Path("/usr/share/fonts/TTF"),
     Path("/usr/share/fonts/OTF"),
@@ -161,17 +191,27 @@ class Font:
             ):
                 names.append(record.string.decode("utf-16-be"))
 
+        fs_selection: int = cast(Any, font["OS/2"]).fsSelection
         return Font(
             names=names,
-            is_bold=bool(font["OS/2"].fsSelection & (1 << 5)),
-            is_italic=bool(font["OS/2"].fsSelection & 1),
+            is_bold=bool(fs_selection & (1 << 5)),
+            is_italic=bool(fs_selection & 1),
         )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("ep")
-    parser.add_argument("-v", "--version", type=int, default=1)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("ep", help="episode, as in source/EP.*")
+    parser.add_argument(
+        "-v",
+        "--version",
+        type=int,
+        default=1,
+        help="release version (default 1)",
+    )
     return parser.parse_args()
 
 
@@ -237,7 +277,7 @@ def get_chapters(subs: list[Subtitles], video: Video) -> Iterable[Chapter]:
 
     lines[video.length] = {}
 
-    for ((start_time, titles), (end_time, _)) in pairwise(lines.items()):
+    for (start_time, titles), (end_time, _) in pairwise(lines.items()):
         if any(text.startswith("#") for lang, text in titles.items()):
             continue
         if any(text.startswith("$") for lang, text in titles.items()):
@@ -273,24 +313,17 @@ def create_chapters_file(chapters: Iterable[Chapter]) -> Path | None:
         for chapter in chapters:
             handle.write("\t\t<ChapterAtom>\n")
             handle.write(
-                "\t\t\t<ChapterTimeStart>{start_time}</ChapterTimeStart>\n"
-                "\t\t\t<ChapterTimeEnd>{end_time}</ChapterTimeEnd>\n"
-                "\t\t\t<ChapterFlagEnabled>{enabled:d}</ChapterFlagEnabled>\n"
-                "\t\t\t<ChapterFlagHidden>{is_hidden:d}</ChapterFlagHidden>\n".format(
-                    enabled=True,
-                    start_time=ms_to_str(chapter.start_time),
-                    end_time=ms_to_str(chapter.end_time),
-                    is_hidden=chapter.is_hidden,
-                )
+                f"\t\t\t<ChapterTimeStart>{ms_to_str(chapter.start_time)}</ChapterTimeStart>\n"
+                f"\t\t\t<ChapterTimeEnd>{ms_to_str(chapter.end_time)}</ChapterTimeEnd>\n"
+                f"\t\t\t<ChapterFlagEnabled>{True:d}</ChapterFlagEnabled>\n"
+                f"\t\t\t<ChapterFlagHidden>{chapter.is_hidden:d}</ChapterFlagHidden>\n"
             )
             for title in chapter.titles:
                 handle.write(
                     "\t\t\t<ChapterDisplay>\n"
-                    "\t\t\t\t<ChapterString>{text}</ChapterString>\n"
-                    "\t\t\t\t<ChapterLanguage>{language}</ChapterLanguage>\n"
-                    "\t\t\t</ChapterDisplay>\n".format(
-                        text=title.text, language=title.language
-                    )
+                    f"\t\t\t\t<ChapterString>{title.text}</ChapterString>\n"
+                    f"\t\t\t\t<ChapterLanguage>{title.language}</ChapterLanguage>\n"
+                    "\t\t\t</ChapterDisplay>\n"
                 )
             handle.write("\t\t</ChapterAtom>\n")
         handle.write("\t</EditionEntry>\n")
@@ -301,7 +334,7 @@ def create_chapters_file(chapters: Iterable[Chapter]) -> Path | None:
 def change_crc(path: Path, checksum: int) -> None:
     tmp_path = Path("tmp.dat")
     status = subprocess.run(
-        ["crcmanip", "patch", path, "-o", tmp_path, "%08x" % checksum],
+        ["crcmanip", "patch", path, "-o", tmp_path, f"{checksum:08x}"],
         check=True,
     )
     if status.returncode != 0:
@@ -417,7 +450,7 @@ def filter_fonts(
         if candidates:
             selected_font_path = candidates[0][1]
             ret.add(selected_font_path)
-            print('"{}"'.format(selected_font_path.resolve()))
+            print(f'"{selected_font_path.resolve()}"')
         else:
             print("-")
 
@@ -486,18 +519,14 @@ def get_video_path(episode: str) -> Path:
 def sort_subs(subs: Iterable[Subtitles]) -> list[Subtitles]:
     lang_priorities = ["eng", "pol"]
 
-    other_subs = list(
-        sorted(
-            (sub for sub in subs if sub.language not in lang_priorities),
-            key=lambda sub: sub.language,
-        )
+    other_subs = sorted(
+        (sub for sub in subs if sub.language not in lang_priorities),
+        key=lambda sub: sub.language,
     )
 
-    priority_subs = list(
-        sorted(
-            (sub for sub in subs if sub.language in lang_priorities),
-            key=lambda sub: lang_priorities.index(sub.language),
-        )
+    priority_subs = sorted(
+        (sub for sub in subs if sub.language in lang_priorities),
+        key=lambda sub: lang_priorities.index(sub.language),
     )
 
     return priority_subs + other_subs

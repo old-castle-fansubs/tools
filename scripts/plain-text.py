@@ -1,20 +1,29 @@
-#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["ass-parser>=1,<2", "ass-tag-parser>=2.4,<3"]
+# ///
+"""Print the dialogue of .ass files as plain text, for spell checking.
+
+One event per line, with tags stripped and line breaks turned into spaces.
+Lines whose actor starts with "[" ([chapter], [karaoke], ...) are left out.
+"""
+
 import argparse
 from pathlib import Path
 
 from ass_parser import read_ass
 from ass_tag_parser import ass_to_plaintext
 
-from oc_tools.util import wrap_exceptions
-
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("source", type=Path, nargs="+")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("source", type=Path, nargs="+", help=".ass files")
     return parser.parse_args()
 
 
-@wrap_exceptions
 def main() -> None:
     args = parse_args()
 

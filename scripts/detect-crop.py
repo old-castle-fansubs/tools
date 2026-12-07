@@ -1,16 +1,27 @@
-#!/usr/bin/python3
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Print the crop area of an episode's source video as W:H:X:Y.
+
+Runs ffmpeg's cropdetect over the first minute of source/EP-src.* and
+prints the most common result, ready for `encode --crop`.
+
+Needs ffmpeg.
+"""
+
 import argparse
 import re
 import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TypeVar
 
 T = TypeVar("T")
 
 
-def most_common(lst: list[T]) -> T:
+def most_common[T](lst: list[T]) -> T:
     return max(set(lst), key=lst.count)
 
 
@@ -26,8 +37,11 @@ class CropArea:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("ep")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("ep", help="episode, as in source/EP-src.*")
     return parser.parse_args()
 
 

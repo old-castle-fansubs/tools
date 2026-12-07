@@ -1,13 +1,40 @@
-#!/usr/bin/env python3.9
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["colorama"]
+# ///
+"""Chart the progress of the ongoing projects.
+
+Reads $XDG_CONFIG_HOME/oc-progress.txt (~/.config/oc-progress.txt). Each
+project is a title line, a line per language listing the steps its
+episodes go through, then a line per episode marking the finished steps
+with x, and the last column says whether the episode is released. Lines
+starting with # are comments.
+
+    Ai no Gakkou Cuore Monogatari
+    pl: Timing, TL, QC
+    en: TL, Edit, QC
+     1 | xxx | xxx | x
+     2 | xx  | x   |
+
+Projects with every episode released are left out.
+"""
+
+import argparse
+import os
+import sys
 from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import colorama
-import xdg
 
-DATA_PATH = Path(xdg.XDG_CONFIG_HOME) / "oc-progress.txt"
+
+def xdg_dir(name: str, default: str) -> Path:
+    return Path(os.environ.get(name) or Path.home() / default)
+
+
+DATA_PATH = xdg_dir("XDG_CONFIG_HOME", ".config") / "oc-progress.txt"
 
 
 def uniq(source: Iterable[Any]) -> list[Any]:
@@ -82,9 +109,13 @@ def get_progress() -> Iterable[AnimeProgress]:
                 episode = int(episode_str)
 
                 for (category, category_steps), category_state in zip(
-                    category_steps_map.items(), category_state_lines
+                    category_steps_map.items(),
+                    category_state_lines,
+                    strict=False,
                 ):
-                    for step, char in zip(category_steps, category_state):
+                    for step, char in zip(
+                        category_steps, category_state, strict=False
+                    ):
                         episode_states[episode, category, step] = (
                             char.lower() == "x"
                         )
@@ -161,6 +192,12 @@ def print_progress(progress: list[AnimeProgress]) -> None:
 
 
 def main() -> None:
+    argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    ).parse_args()
+    if not DATA_PATH.exists():
+        sys.exit(f"{DATA_PATH} does not exist, see --help")
     progress = list(get_progress())
     ongoing_progress = [anime for anime in progress if not anime.finished]
     print_progress(ongoing_progress)
