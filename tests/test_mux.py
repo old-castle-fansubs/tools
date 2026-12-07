@@ -1,0 +1,137 @@
+import zlib
+from pathlib import Path
+
+import pysubs2
+import pytest
+from loader import load
+from samples import ass, event, style
+
+mux = load("mux")
+
+
+def subtitles(tmp_path: Path, name: str, text: str) -> "mux.Subtitles":
+    path = tmp_path / name
+    path.write_text(text)
+    return mux.Subtitles.from_path(path)
+
+
+@pytest.mark.parametrize(
+    ("lang", "code"),
+    [("en_US", "eng"), ("pl-PL", "pol"), ("ro", "rum"), ("nl_NL", "dut")],
+)
+def test_iso_639_2(lang: str, code: str) -> None:
+    assert mux.get_iso_639_2_lang_code(lang) == code
+
+
+def test_unknown_language() -> None:
+    with pytest.raises(ValueError):
+        mux.get_iso_639_2_lang_code("xx")
+
+
+def test_sort_subs(tmp_path: Path) -> None:
+    subs = [
+        subtitles(tmp_path, f"{lang}-05.ass", ass(info={"Language": lang}))
+        for lang in ["ro", "pl_PL", "nl", "en_US"]
+    ]
+    assert [s.language for s in mux.sort_subs(subs)] == [
+        "eng",
+        "pol",
+        "dut",
+        "rum",
+    ]
+
+
+def test_chapters(tmp_path: Path) -> None:
+    def chapters(lang: str, *titles: str) -> str:
+        return ass(
+            *(
+                event(
+                    f"0:0{i}:00.00",
+                    f"0:0{i}:00.00",
+                    title,
+                    actor="[chapter]",
+                    kind="Comment",
+                )
+                for i, title in enumerate(titles)
+            ),
+            info={"Language": lang},
+        )
+
+    subs = [
+        subtitles(
+            tmp_path,
+            "en-05.ass",
+            chapters("en_US", "Opening", "$Preview", "#Skip", "Part B"),
+        ),
+        subtitles(
+            tmp_path,
+            "pl-05.ass",
+            chapters("pl_PL", "Czołówka", "$Zapowiedź", "#Pomiń", "Część B"),
+        ),
+    ]
+    video = mux.Video(path=tmp_path / "05.mkv", length=300_000)
+
+    result = list(mux.get_chapters(subs, video))
+
+    assert [(c.start_time, c.end_time, c.is_hidden) for c in result] == [
+        (0, 60_000, False),
+        (60_000, 120_000, True),
+        (180_000, 300_000, False),
+    ]
+    assert [(t.language, t.text) for t in result[1].titles] == [
+        ("eng", "Preview"),
+        ("pol", "Zapowiedź"),
+    ]
+
+
+def test_used_font_styles(tmp_path: Path) -> None:
+    subs = subtitles(
+        tmp_path,
+        "en-05.ass",
+        ass(
+            event("0:00:01.00", "0:00:02.00", r"Plain {\b1}bold{\i1} both"),
+            event(
+                "0:00:03.00",
+                "0:00:04.00",
+                r"{\fnComic Sans}Signs",
+                style_name="Sign",
+            ),
+            event("0:00:05.00", "0:00:06.00", r"{\fnUnused}x", kind="Comment"),
+            styles=[style("Default"), style("Sign", font="Impact", bold=1)],
+        ),
+    )
+    assert set(mux.get_used_font_styles(subs)) == {
+        mux.StyleInfo("Arial", 400, False),
+        mux.StyleInfo("Arial", 700, True),
+        mux.StyleInfo("Impact", 700, False),
+        mux.StyleInfo("Comic Sans", 700, False),
+    }
+
+
+def test_checksum_encodes_version_and_episode(tmp_path: Path) -> None:
+    paths = []
+    for name in ["a", "b"]:
+        path = tmp_path / name
+        path.write_bytes(name.encode() * 100)
+        paths.append(path)
+    checksum = mux.get_checksum(2, "05", paths)
+    expected_high = (
+        zlib.crc32(b"a" * 100) & 0xFFFF0000
+        ^ zlib.crc32(b"b" * 100) & 0xFFFF0000
+    )
+    assert checksum & 0xFFFF0000 == expected_high
+    assert f"{checksum:08X}"[4:] == "2005"
+
+
+@pytest.mark.parametrize(
+    ("value", "weight"),
+    [(True, 700), (False, 400), (1, 700), (0, 400), (600, 600)],
+)
+def test_bold_to_weight(value: int | bool, weight: int) -> None:
+    assert mux.bold_to_weight(value) == weight
+
+
+def test_ms_to_str() -> None:
+    assert mux.ms_to_str(3_723_004) == pysubs2.time.ms_to_str(
+        3_723_004, fractions=True
+    )

@@ -87,6 +87,26 @@ progress *args:
 lint:
     @uvx prek@0.2.24 run --all-files
 
+# Run the tests (default: all), each with its script's pinned dependencies
+[group('dev')]
+test *files:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{ quote(justfile_directory()) }}
+    files=("$@")
+    [ ${#files[@]} -gt 0 ] || files=(tests/test_*.py)
+    status=0
+    for file in "${files[@]}"; do
+        name=$(basename "$file" .py)
+        name=${name#test_}
+        script="scripts/${name//_/-}.py"
+        cutoff=$(sed -n 's/^# exclude-newer = "\(.*\)"$/\1/p' "$script")
+        uv run --quiet --no-project ${cutoff:+--exclude-newer "$cutoff"} \
+            --with-requirements "$script" --with pytest==9.2.0 \
+            pytest --quiet --no-header -p no:cacheprovider "$file" || status=1
+    done
+    exit $status
+
 # Type-check scripts (default: all), each in its own uv environment
 [group('dev')]
 typecheck *files:
