@@ -156,6 +156,11 @@ def test_parse_at_refuses(text: str) -> None:
         ("[OldCastle] Cuore - 26 [E01E201A].mkv", "Cuore", 2, 26),
         ("[OldCastle] Sequence [ABF01000].mkv", "Sequence", 1, None),
         ("[OldCastle-SWS] Lassie - 049 [ABCD1031].mkv", "Lassie", 1, 49),
+        # now: a real CRC32, and the version next to the episode
+        ("[OldCastle] Cuore - 05 [12345678].mkv", "Cuore", 1, 5),
+        ("[OldCastle] Cuore - 05v2 [12345678].mkv", "Cuore", 2, 5),
+        ("[OldCastle] Sequence [12345678].mkv", "Sequence", 1, None),
+        ("[OldCastle] Sequence v3 [12345678].mkv", "Sequence", 3, None),
     ],
 )
 def test_names(

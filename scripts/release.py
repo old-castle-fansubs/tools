@@ -172,18 +172,31 @@ class Release:
 def get_project_title(path: Path) -> str:
     title = path.stem if path.is_file() else path.name
     title = re.sub(r"\[[^\]]+\]", "", title).strip()
-    return re.sub(r"\s*- \d+(-\d+)?$", "", title).strip()
+    title = re.sub(r"\s*- \d+(v\d+)?(-\d+)?$", "", title)
+    return re.sub(r"\s+v\d+$", "", title).strip()
 
 
 def get_version(name: str) -> int:
-    match = re.search(r"\[[0-9a-f]{4}([0-9a-f])[0-9a-f]{3}\]", name, re.I)
-    if not match:
-        raise ValueError(f"no [CRC32] with a version in {name}")
-    return int(match.group(1), 16)
+    """The version: "Title - 05v2 [CRC32]" or "Title v2 [CRC32]".
+
+    Older releases had no "vN" and forced their CRC32 to XXXXVEEE instead,
+    V the version and EEE the episode; a CRC32 that reads so is taken as
+    one of them.
+    """
+    crc = re.search(r"\[([0-9a-f]{8})\]", name, flags=re.I)
+    if not crc:
+        raise ValueError(f"no [CRC32] in {name}")
+    if match := re.search(r"(?<=[\d ])v(\d+) \[", name):
+        return int(match.group(1))
+    checksum = int(crc.group(1), 16)
+    version = checksum >> 12 & 0xF
+    if version and checksum & 0xFFF == (get_episode_number(name) or 0):
+        return version
+    return 1
 
 
 def get_episode_number(name: str) -> int | None:
-    match = re.search(r"(\d+) \[[0-9a-f]{8}\]", name, flags=re.I)
+    match = re.search(r"(?<![v\d])(\d+)(v\d+)? \[[0-9a-f]{8}\]", name, re.I)
     return int(match.group(1)) if match else None
 
 
