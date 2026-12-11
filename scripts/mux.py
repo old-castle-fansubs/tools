@@ -89,7 +89,7 @@ FONT_DIRS = [
 ]
 
 
-KNOWN_LANGUAGES = ("en", "pl", "ro", "nl")
+KNOWN_LANGUAGES = ("en", "pl", "ro", "nl", "ja")
 
 
 def get_iso_639_2_lang_code(lang: str) -> str:
@@ -102,6 +102,8 @@ def get_iso_639_2_lang_code(lang: str) -> str:
         return "rum"
     if lang in {"nl", "nl-nl"}:
         return "dut"
+    if lang in {"ja", "jpn", "ja-jp"}:
+        return "jpn"
     raise ValueError(f"unknown language {lang}")
 
 

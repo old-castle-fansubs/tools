@@ -17,7 +17,13 @@ def subtitles(tmp_path: Path, name: str, text: str) -> "mux.Subtitles":
 
 @pytest.mark.parametrize(
     ("lang", "code"),
-    [("en_US", "eng"), ("pl-PL", "pol"), ("ro", "rum"), ("nl_NL", "dut")],
+    [
+        ("en_US", "eng"),
+        ("pl-PL", "pol"),
+        ("ro", "rum"),
+        ("nl_NL", "dut"),
+        ("ja", "jpn"),
+    ],
 )
 def test_iso_639_2(lang: str, code: str) -> None:
     assert mux.get_iso_639_2_lang_code(lang) == code
@@ -31,12 +37,13 @@ def test_unknown_language() -> None:
 def test_sort_subs(tmp_path: Path) -> None:
     subs = [
         subtitles(tmp_path, f"{lang}-05.ass", ass(info={"Language": lang}))
-        for lang in ["ro", "pl_PL", "nl", "en_US"]
+        for lang in ["ro", "ja", "pl_PL", "nl", "en_US"]
     ]
     assert [s.language for s in mux.sort_subs(subs)] == [
         "eng",
         "pol",
         "dut",
+        "jpn",
         "rum",
     ]
 
@@ -143,14 +150,14 @@ def test_ms_to_str() -> None:
 
 
 BSUB_HEAD = (
-    "[Script Info]\nTitle: Show - 01\nLanguages: ja, pl, en\n\n[Events]\n"
+    "[Script Info]\nTitle: Show - 01\nLanguages: ja, pl, en, xx\n\n[Events]\n"
 )
 
 
 def test_bsub_languages_are_the_known_ones(tmp_path: Path) -> None:
     path = tmp_path / "01.bsub"
     path.write_text(BSUB_HEAD)
-    assert mux.bsub_languages(path) == ["pl", "en"]
+    assert mux.bsub_languages(path) == ["ja", "pl", "en"]
 
 
 def test_export_bsub_runs_bubblesub2(
@@ -164,13 +171,17 @@ def test_export_bsub_runs_bubblesub2(
     def fake_run(command, env, **kwargs):  # noqa: ANN001, ANN003
         calls.append(command)
         assert env["PYTHONPATH"] == "/checkout"
-        written = "".join(f"{out}/01-{lang}.ass\n" for lang in command[-4:-2])
+        written = "".join(f"{out}/01-{lang}.ass\n" for lang in command[-5:-2])
         return mux.subprocess.CompletedProcess(command, 0, written)
 
     monkeypatch.setenv("OC_BUBBLESUB2", "/checkout")
     monkeypatch.setattr(mux.subprocess, "run", fake_run)
 
-    assert mux.export_bsub(path, out) == [out / "01-pl.ass", out / "01-en.ass"]
+    assert mux.export_bsub(path, out) == [
+        out / "01-ja.ass",
+        out / "01-pl.ass",
+        out / "01-en.ass",
+    ]
     assert calls[0][:6] == [
         "uv",
         "run",
@@ -184,6 +195,7 @@ def test_export_bsub_runs_bubblesub2(
         "-m",
         "bubblesub2.export",
         str(path),
+        "ja",
         "pl",
         "en",
         "-o",
