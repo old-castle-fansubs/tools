@@ -220,3 +220,37 @@ def test_fonts_of_lines_the_parser_refuses(tmp_path: Path) -> None:
     )
     styles = set(mux.get_used_font_styles(subtitles(tmp_path, "05.ass", text)))
     assert "Sign" in {style.family for style in styles}
+
+
+def test_english_is_the_default_subtitle_track(tmp_path: Path) -> None:
+    subs = mux.sort_subs(
+        [
+            subtitles(tmp_path, f"{lang}-05.ass", ass(info={"Language": lang}))
+            for lang in ["ja", "pl", "en"]
+        ]
+    )
+    assert [s.language for s in subs] == ["eng", "pol", "jpn"]
+    args = mux.subtitle_args(subs)
+    assert args[:5] == [
+        "--language",
+        "0:eng",
+        "--default-track-flag",
+        "0:yes",
+        str(subs[0].path),
+    ]
+    assert args.count("0:yes") == 1
+    assert args.count("0:no") == 2
+
+
+def test_without_english_the_first_track_is_the_default(
+    tmp_path: Path,
+) -> None:
+    subs = mux.sort_subs(
+        [
+            subtitles(tmp_path, f"{lang}-05.ass", ass(info={"Language": lang}))
+            for lang in ["ja", "pl"]
+        ]
+    )
+    args = mux.subtitle_args(subs)
+    assert args[1:4] == ["0:pol", "--default-track-flag", "0:yes"]
+    assert args[6:9] == ["0:jpn", "--default-track-flag", "0:no"]

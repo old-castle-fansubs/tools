@@ -238,6 +238,27 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def subtitle_args(subs: list[Subtitles]) -> list[str]:
+    """mkvmerge arguments adding `subs`, with one default track: English
+    if there is one, the first otherwise (mkvmerge alone marks them all)."""
+    default = next((sub for sub in subs if sub.language == "eng"), None)
+    if default is None and subs:
+        default = subs[0]
+    args: list[str] = []
+    for sub in subs:
+        flag = "yes" if sub is default else "no"
+        args.extend(
+            [
+                "--language",
+                f"0:{sub.language}",
+                "--default-track-flag",
+                f"0:{flag}",
+                str(sub.path),
+            ]
+        )
+    return args
+
+
 def mux(
     title: str,
     video: Video,
@@ -257,8 +278,7 @@ def mux(
         str(video.path),
     ]
 
-    for sub in subs:
-        mux_args.extend(["--language", f"0:{sub.language}", str(sub.path)])
+    mux_args.extend(subtitle_args(subs))
 
     if chapters_path:
         mux_args.extend(["--chapters", str(chapters_path)])
