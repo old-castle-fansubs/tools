@@ -140,3 +140,71 @@ def test_ms_to_str() -> None:
     assert mux.ms_to_str(3_723_004) == pysubs2.time.ms_to_str(
         3_723_004, fractions=True
     )
+
+
+BSUB_HEAD = (
+    "[Script Info]\nTitle: Show - 01\nLanguages: ja, pl, en\n\n[Events]\n"
+)
+
+
+def test_bsub_languages_are_the_known_ones(tmp_path: Path) -> None:
+    path = tmp_path / "01.bsub"
+    path.write_text(BSUB_HEAD)
+    assert mux.bsub_languages(path) == ["pl", "en"]
+
+
+def test_export_bsub_runs_bubblesub2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "01.bsub"
+    path.write_text(BSUB_HEAD)
+    out = tmp_path / "out"
+    calls: list[list[str]] = []
+
+    def fake_run(command, env, **kwargs):  # noqa: ANN001, ANN003
+        calls.append(command)
+        assert env["PYTHONPATH"] == "/checkout"
+        written = "".join(f"{out}/01-{lang}.ass\n" for lang in command[-4:-2])
+        return mux.subprocess.CompletedProcess(command, 0, written)
+
+    monkeypatch.setenv("OC_BUBBLESUB2", "/checkout")
+    monkeypatch.setattr(mux.subprocess, "run", fake_run)
+
+    assert mux.export_bsub(path, out) == [out / "01-pl.ass", out / "01-en.ass"]
+    assert calls[0][:6] == [
+        "uv",
+        "run",
+        "--quiet",
+        "--frozen",
+        "--project",
+        "/checkout",
+    ]
+    assert calls[0][6:] == [
+        "python",
+        "-m",
+        "bubblesub2.export",
+        str(path),
+        "pl",
+        "en",
+        "-o",
+        str(out),
+    ]
+
+
+def test_export_bsub_needs_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "01.bsub"
+    path.write_text(BSUB_HEAD)
+    monkeypatch.delenv("OC_BUBBLESUB2", raising=False)
+
+    with pytest.raises(RuntimeError, match="OC_BUBBLESUB2"):
+        mux.export_bsub(path, tmp_path)
+
+
+def test_fonts_of_lines_the_parser_refuses(tmp_path: Path) -> None:
+    text = ass(
+        event("0:00:00.00", "0:00:01.00", r"{\t(-300,350,\fnOther)\fnSign}x"),
+    )
+    styles = set(mux.get_used_font_styles(subtitles(tmp_path, "05.ass", text)))
+    assert "Sign" in {style.family for style in styles}

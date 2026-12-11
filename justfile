@@ -7,6 +7,10 @@ set positional-arguments
 scripts := justfile_directory() / "scripts"
 run := "uv run --quiet --script"
 
+# the bubblesub2 checkout mux exports .bsub files with; the environment's
+# OC_BUBBLESUB2 wins
+export OC_BUBBLESUB2 := env("OC_BUBBLESUB2", home_directory() / "work/priv/bubblesub2")
+
 [private]
 default:
     @just --justfile {{ quote(justfile()) }} --list --unsorted

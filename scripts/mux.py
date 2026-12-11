@@ -15,8 +15,13 @@
 
 Picks up source/EP.* as the video and every file here named EP, EP-* or
 *-EP as a subtitle track: English first, then Polish, then the rest by
-language. The fonts the subtitles use are attached, looked up in
-$XDG_CONFIG_HOME/oc-fonts, ~/.local/share/fonts and /usr/share/fonts/{TTF,OTF}.
+language. A .bsub file (bubblesub2's multilingual format) gives a track
+for each language it has that mux knows, exported by bubblesub2 itself
+-- line breaks and scripted effects baked in -- from the checkout that
+$OC_BUBBLESUB2 names (the justfile defaults it to
+~/work/priv/bubblesub2). The fonts the subtitles use are attached,
+looked up in the fonts repo next to this one, $XDG_CONFIG_HOME/oc-fonts,
+~/.local/share/fonts and /usr/share/fonts/{TTF,OTF}.
 
 Chapters come from [chapter] lines in the subtitles, one title per
 language. A title starting with "#" is left out and one starting with "$"
@@ -36,8 +41,11 @@ import argparse
 import contextlib
 import itertools
 import os
+import re
 import shelve
+import shlex
 import subprocess
+import tempfile
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -72,11 +80,16 @@ def xdg_dir(name: str, default: str) -> Path:
 
 SHELVE_PATH = xdg_dir("XDG_CACHE_HOME", ".cache") / "oc-tools.dat"
 FONT_DIRS = [
+    # the oc fonts repo, a sibling of this one
+    Path(__file__).resolve().parent.parent.parent / "fonts",
     xdg_dir("XDG_CONFIG_HOME", ".config") / "oc-fonts",
     Path("~/.local/share/fonts").expanduser(),
     Path("/usr/share/fonts/TTF"),
     Path("/usr/share/fonts/OTF"),
 ]
+
+
+KNOWN_LANGUAGES = ("en", "pl", "ro", "nl")
 
 
 def get_iso_639_2_lang_code(lang: str) -> str:
@@ -374,8 +387,15 @@ def get_used_font_styles(subs: Subtitles) -> Iterable[StyleInfo]:
 
         try:
             ass_line = ass_tag_parser.parse_ass(line.text)
-        except ass_tag_parser.errors.BaseError as ex:
-            print(f"Error parsing line #{i + 1} ({line.text}): {ex}")
+        except ass_tag_parser.errors.BaseError:
+            # tags libass takes but the parser doesn't (a \t or \fade
+            # starting before the line, as cut-up effects have): the fonts
+            # it names are all that matter here
+            used_font_styles.update(
+                StyleInfo(name.strip(), weight, is_italic)
+                for name in re.findall(r"\\fn([^\\}]+)", line.text)
+                if name.strip()
+            )
             continue
 
         for ass_item in ass_line:
@@ -492,6 +512,57 @@ def get_subs_paths(episode: str) -> list[Path]:
     return found
 
 
+def bsub_languages(path: Path) -> list[str]:
+    """The languages a .bsub file has that mux knows, from its Script
+    Info's Languages."""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("[") and line.strip() != "[Script Info]":
+            break
+        key, _, value = line.partition(":")
+        if key.strip() == "Languages":
+            codes = [code.strip() for code in value.split(",")]
+            return [code for code in codes if code in KNOWN_LANGUAGES]
+    return []
+
+
+def bubblesub2_command(checkout: str) -> tuple[list[str], dict[str, str]]:
+    """How to run bubblesub2's own code from its checkout, the way its
+    `bsub` launcher does."""
+    root = Path(checkout).expanduser()
+    command = [
+        "uv",
+        "run",
+        "--quiet",
+        "--frozen",
+        "--project",
+        str(root),
+        "python",
+    ]
+    return command, {**os.environ, "PYTHONPATH": str(root)}
+
+
+def export_bsub(path: Path, output_dir: Path) -> list[Path]:
+    """`path`'s languages as .ass files written by bubblesub2.export."""
+    languages = bsub_languages(path)
+    if not languages:
+        raise RuntimeError(f"{path}: no languages to release")
+    checkout = os.environ.get("OC_BUBBLESUB2")
+    if not checkout:
+        raise RuntimeError(
+            f"{path}: set OC_BUBBLESUB2 to a bubblesub2 checkout to export it"
+        )
+    command, env = bubblesub2_command(checkout)
+    command += ["-m", "bubblesub2.export", str(path), *languages]
+    command += ["-o", str(output_dir)]
+    print("$", shlex.join(command))
+    result = subprocess.run(
+        command, env=env, stdout=subprocess.PIPE, text=True, check=False
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"{path}: bubblesub2 couldn't export it")
+    return [Path(line) for line in result.stdout.splitlines() if line]
+
+
 def get_video_path(episode: str) -> Path:
     for path in Path("source").iterdir():
         if path.stem == episode:
@@ -520,7 +591,15 @@ def main() -> None:
     episode = args.ep
     version = args.version
 
-    subs = [Subtitles.from_path(path) for path in get_subs_paths(episode)]
+    exported_dir = Path(tempfile.mkdtemp(prefix="mux-"))
+    subs_paths: list[Path] = []
+    for path in get_subs_paths(episode):
+        if path.suffix == ".bsub":
+            with header(f"Exporting {path}"):
+                subs_paths += export_bsub(path, exported_dir)
+        else:
+            subs_paths.append(path)
+    subs = [Subtitles.from_path(path) for path in subs_paths]
     video = Video.from_path(get_video_path(episode))
 
     subs = sort_subs(subs)
@@ -572,6 +651,9 @@ def main() -> None:
         )
         if temp_chapters_path and temp_chapters_path.exists():
             temp_chapters_path.unlink()
+        for path in exported_dir.iterdir():
+            path.unlink()
+        exported_dir.rmdir()
 
     with header("Naming"):
         target_path = Path(
