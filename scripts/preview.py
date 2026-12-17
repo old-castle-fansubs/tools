@@ -14,9 +14,14 @@ gives a track for each language it has that mux knows, exported by
 bubblesub2 from the checkout $OC_BUBBLESUB2 names, scripted effects
 baked in, as mux does. Chapters come from the first track's [chapter]
 lines, as mux makes them: a title starting with "#" is left out, and so
-is one starting with "$" (a hidden chapter in the release). mpv gets the fonts repo next to this one and
-$XDG_CONFIG_HOME/oc-fonts as its subtitle fonts; the system's fonts it
-finds itself. Arguments after EP go to mpv.
+is one starting with "$" (a hidden chapter in the release). mpv gets the
+fonts repo next to this one and $XDG_CONFIG_HOME/oc-fonts as its
+subtitle fonts; the system's fonts it finds itself. Arguments after EP
+go to mpv.
+
+Ctrl+R in mpv exports the .bsub files again and reloads every subtitle
+track, keeping the place and the track shown: save in bubblesub2, then
+press it. Chapters stay as they were when mpv started.
 
 Needs mpv.
 """
@@ -86,8 +91,9 @@ def bsub_languages(path: Path) -> list[str]:
     return []
 
 
-def export_bsub(path: Path, output_dir: Path) -> list[Path]:
-    """`path`'s languages as .ass files written by bubblesub2.export."""
+def export_command(path: Path, output_dir: Path) -> list[str]:
+    """How bubblesub2.export writes `path`'s languages into output_dir,
+    the environment it needs included."""
     languages = bsub_languages(path)
     if not languages:
         raise SystemExit(f"{path}: no languages to preview")
@@ -97,7 +103,9 @@ def export_bsub(path: Path, output_dir: Path) -> list[Path]:
             f"{path}: set OC_BUBBLESUB2 to a bubblesub2 checkout to export it"
         )
     root = Path(checkout).expanduser()
-    command = [
+    return [
+        "env",
+        f"PYTHONPATH={root}",
         "uv",
         "run",
         "--quiet",
@@ -110,15 +118,16 @@ def export_bsub(path: Path, output_dir: Path) -> list[Path]:
         str(path),
         *languages,
         "-o",
-        str(output_dir),
+        str(output_dir.resolve()),
     ]
+
+
+def export_bsub(path: Path, output_dir: Path) -> list[Path]:
+    """`path`'s languages as .ass files written by bubblesub2.export."""
+    command = export_command(path, output_dir)
     print("$", shlex.join(command))
     result = subprocess.run(
-        command,
-        env={**os.environ, "PYTHONPATH": str(root)},
-        stdout=subprocess.PIPE,
-        text=True,
-        check=False,
+        command, stdout=subprocess.PIPE, text=True, check=False
     )
     if result.returncode != 0:
         raise SystemExit(f"{path}: bubblesub2 couldn't export it")
@@ -198,11 +207,107 @@ def link_fonts(fonts_dir: Path) -> None:
                 target.symlink_to(font.resolve())
 
 
+def lua_string(text: str) -> str:
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f'"{escaped}"'
+
+
+RELOAD_LUA = """\
+-- written by oc preview: Ctrl+R exports the subtitles again and reloads them
+local exports = {%s}
+
+local function selected_file(property)
+    for _, track in ipairs(mp.get_property_native("track-list")) do
+        if track.type == "sub" and track.id == mp.get_property_number(property) then
+            return track["external-filename"]
+        end
+    end
+end
+
+local function select_file(property, path)
+    for _, track in ipairs(mp.get_property_native("track-list")) do
+        if track.type == "sub" and path and track["external-filename"] == path then
+            mp.set_property_number(property, track.id)
+            return
+        end
+    end
+    -- setting "no" when the option already says "no" changes nothing,
+    -- though sub-reload has selected a track since: go through "auto"
+    mp.set_property(property, "auto")
+    mp.set_property(property, "no")
+end
+
+local function reload_tracks()
+    -- sub-reload adds each track again under a new id and selects it:
+    -- remember what was shown by file, and show it again afterwards
+    local primary = selected_file("sid")
+    local secondary = selected_file("secondary-sid")
+    local ids = {}
+    for _, track in ipairs(mp.get_property_native("track-list")) do
+        if track.type == "sub" and track.external then
+            table.insert(ids, track.id)
+        end
+    end
+    for _, id in ipairs(ids) do
+        mp.commandv("sub-reload", tostring(id))
+    end
+    -- the main one first: a track can't be both, and the last reloaded
+    -- is the main one now
+    select_file("sid", primary)
+    select_file("secondary-sid", secondary)
+    mp.osd_message("Subtitles reloaded", 2)
+end
+
+local function export(i)
+    if i > #exports then
+        reload_tracks()
+        return
+    end
+    mp.command_native_async({
+        name = "subprocess",
+        args = exports[i],
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+    }, function(success, result, err)
+        if not success or result.status ~= 0 then
+            local why = err or (result and result.stderr) or ""
+            mp.msg.error(why)
+            mp.osd_message("Export failed:\\n" .. why, 10)
+            return
+        end
+        export(i + 1)
+    end)
+end
+
+mp.add_forced_key_binding("ctrl+r", "oc-preview-reload", function()
+    mp.osd_message("Exporting subtitles...", 30)
+    export(1)
+end)
+"""
+
+
+def reload_script(commands: list[list[str]], path: Path) -> None:
+    """The mpv script that binds Ctrl+R to running commands, then
+    reloading the subtitle tracks."""
+    tables = ", ".join(
+        "{" + ", ".join(lua_string(arg) for arg in command) + "}"
+        for command in commands
+    )
+    path.write_text(RELOAD_LUA % tables, encoding="utf-8")
+
+
 def mpv_command(
     video: Path,
     subs: list[Path],
     fonts_dir: Path,
     chapters: Path | None,
+    script: Path | None,
     extra: list[str],
 ) -> list[str]:
     return [
@@ -213,6 +318,7 @@ def mpv_command(
         f"--sub-fonts-dir={fonts_dir}",
         "--embeddedfonts=no",
         *([f"--chapters-file={chapters}"] if chapters else []),
+        *([f"--script={script}"] if script else []),
         *extra,
     ]
 
@@ -234,11 +340,15 @@ def main() -> None:
         fonts_dir = Path(temp) / "fonts"
         fonts_dir.mkdir()
         subs: list[Path] = []
+        exports: list[list[str]] = []
         for path in get_subs_paths(args.ep):
             if path.suffix == ".bsub":
                 subs += export_bsub(path, exported_dir)
+                exports.append(export_command(path, exported_dir))
             else:
                 subs.append(path)
+        script = Path(temp) / "oc-preview-reload.lua"
+        reload_script(exports, script)
         link_fonts(fonts_dir)
         subs = sort_subs(subs)
         chapters = get_chapters(subs[0]) if subs else []
@@ -246,7 +356,9 @@ def main() -> None:
         if chapters:
             chapters_path = Path(temp) / "chapters.txt"
             chapters_file(chapters, chapters_path)
-        command = mpv_command(video, subs, fonts_dir, chapters_path, extra)
+        command = mpv_command(
+            video, subs, fonts_dir, chapters_path, script, extra
+        )
         subprocess.run(command, check=False)
 
 

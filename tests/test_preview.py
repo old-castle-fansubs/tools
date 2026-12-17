@@ -43,6 +43,7 @@ def test_mpv_gets_the_subs_and_fonts() -> None:
         [Path("a.ass")],
         Path("f"),
         Path("c.txt"),
+        Path("r.lua"),
         ["--start=51"],
     )
     assert command == [
@@ -53,6 +54,7 @@ def test_mpv_gets_the_subs_and_fonts() -> None:
         "--sub-fonts-dir=f",
         "--embeddedfonts=no",
         "--chapters-file=c.txt",
+        "--script=r.lua",
         "--start=51",
     ]
 
@@ -104,3 +106,32 @@ def test_no_chapters_from_srt(tmp_path: Path) -> None:
     path = tmp_path / "01-en.srt"
     path.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n")
     assert preview.get_chapters(path) == []
+
+
+def test_lua_string_escapes() -> None:
+    assert preview.lua_string('a "b"\\c\nd') == '"a \\"b\\"\\\\c\\nd"'
+
+
+def test_reload_script_lists_the_exports(tmp_path: Path) -> None:
+    path = tmp_path / "r.lua"
+    preview.reload_script([["env", "X=1", "uv"], ["uv", "a b"]], path)
+    text = path.read_text()
+    assert 'local exports = {{"env", "X=1", "uv"}, {"uv", "a b"}}' in text
+    assert 'mp.add_forced_key_binding("ctrl+r"' in text
+
+
+def test_export_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "01.bsub"
+    path.write_text("[Script Info]\nLanguages: ja, en\n")
+    monkeypatch.setenv("OC_BUBBLESUB2", "/b2")
+    command = preview.export_command(path, tmp_path / "out")
+    assert command[:3] == ["env", "PYTHONPATH=/b2", "uv"]
+    assert command[-5:] == [
+        str(path),
+        "ja",
+        "en",
+        "-o",
+        str((tmp_path / "out").resolve()),
+    ]
