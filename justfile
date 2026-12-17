@@ -45,6 +45,12 @@ extract-ass *args:
 plain-text *args:
     @{{ run }} {{ quote(scripts / "plain-text.py") }} "$@"
 
+# Print a spot's colour in a video, frame by frame, as ASS tags
+[group('subs')]
+[no-cd]
+sample-color *args:
+    @{{ run }} {{ quote(scripts / "sample-color.py") }} "$@"
+
 # Print Japanese closed captions as plain dialogue
 [group('subs')]
 [no-cd]
