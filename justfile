@@ -75,6 +75,12 @@ encode *args:
 mux *args:
     @{{ run }} {{ quote(scripts / "mux.py") }} "$@"
 
+# Play an episode in mpv with its subtitles, without muxing
+[group('release')]
+[no-cd]
+preview *args:
+    @{{ run }} {{ quote(scripts / "preview.py") }} "$@"
+
 # Release on nyaa.si, anidex.info and the site, seeded from frost
 [group('release')]
 [no-cd]
