@@ -1,3 +1,4 @@
+import io
 from pathlib import Path
 
 import pytest
@@ -135,3 +136,58 @@ def test_export_command(
         "-o",
         str((tmp_path / "out").resolve()),
     ]
+
+
+class FakeExport:
+    """Stands in for bubblesub2.export --progress."""
+
+    def __init__(self, command: list[str], **_kwargs: object) -> None:
+        self.command = command
+        self.stderr = io.StringIO(
+            "progress 0 2\nprogress 1 2\na warning\nprogress 2 2\n"
+        )
+        self.stdout = io.StringIO("out/01-ja.ass\nout/01-en.ass\n")
+        self.returncode = 0
+
+    def wait(self) -> int:
+        return self.returncode
+
+
+def test_export_bsub_shows_progress_and_returns_the_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "01.bsub"
+    path.write_text("[Script Info]\nLanguages: ja, en\n")
+    monkeypatch.setenv("OC_BUBBLESUB2", "/b2")
+    started: list[FakeExport] = []
+
+    def popen(command: list[str], **kwargs: object) -> FakeExport:
+        started.append(FakeExport(command, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(preview.subprocess, "Popen", popen)
+    written = preview.export_bsub(path, tmp_path / "out")
+    assert written == [Path("out/01-ja.ass"), Path("out/01-en.ass")]
+    assert started[0].command[-1] == "--progress"
+    err = capsys.readouterr().err
+    assert "a warning" in err
+    assert "progress 1 2" not in err
+
+
+def test_a_failed_export_stops_the_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "01.bsub"
+    path.write_text("[Script Info]\nLanguages: en\n")
+    monkeypatch.setenv("OC_BUBBLESUB2", "/b2")
+
+    def popen(command: list[str], **kwargs: object) -> FakeExport:
+        failed = FakeExport(command, **kwargs)
+        failed.returncode = 1
+        return failed
+
+    monkeypatch.setattr(preview.subprocess, "Popen", popen)
+    with pytest.raises(SystemExit, match="couldn't export"):
+        preview.export_bsub(path, tmp_path / "out")

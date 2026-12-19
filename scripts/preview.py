@@ -1,6 +1,11 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = []
+# dependencies = [
+#     "tqdm==4.70.1",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
 # ///
 """Play an episode in mpv with its subtitles, as mux would release them,
 without muxing; run from the episode's directory.
@@ -31,9 +36,15 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
+
+from tqdm import tqdm
+
+# what bubblesub2.export --progress says as each scripted line is done
+PROGRESS_RE = re.compile(r"progress (\d+) (\d+)")
 
 
 def xdg_dir(name: str, default: str) -> Path:
@@ -123,15 +134,28 @@ def export_command(path: Path, output_dir: Path) -> list[str]:
 
 
 def export_bsub(path: Path, output_dir: Path) -> list[Path]:
-    """`path`'s languages as .ass files written by bubblesub2.export."""
-    command = export_command(path, output_dir)
+    """`path`'s languages as .ass files written by bubblesub2.export, with
+    a progress bar over the lines its scripts make."""
+    command = [*export_command(path, output_dir), "--progress"]
     print("$", shlex.join(command))
-    result = subprocess.run(
-        command, stdout=subprocess.PIPE, text=True, check=False
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
-    if result.returncode != 0:
+    assert process.stdout is not None and process.stderr is not None
+    with tqdm(desc=path.name, unit="line", leave=False) as bar:
+        for row in process.stderr:
+            match = PROGRESS_RE.fullmatch(row.strip())
+            if match:
+                bar.total = int(match[2])
+                bar.n = int(match[1])
+                bar.refresh()
+            else:
+                bar.write(row, end="", file=sys.stderr)
+    # only the paths written: a few lines, so the pipe can't fill meanwhile
+    written = process.stdout.read()
+    if process.wait() != 0:
         raise SystemExit(f"{path}: bubblesub2 couldn't export it")
-    return [Path(line) for line in result.stdout.splitlines() if line]
+    return [Path(line) for line in written.splitlines() if line]
 
 
 def language_of(path: Path) -> str:
