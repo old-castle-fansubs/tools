@@ -68,12 +68,43 @@ def test_no_subs(
 def test_attachments(tmp_path: Path, commands: list[list[str]]) -> None:
     extract_ass.extract_attachments(tmp_path / "a.mkv", tmp_path / "fonts")
     assert sorted(p.name for p in (tmp_path / "fonts").iterdir()) == [
-        "1_arial.ttf",
-        "2_comic.ttf",
+        "arial.ttf",
+        "comic.ttf",
     ]
     assert (
-        tmp_path / "fonts" / "2_comic.ttf"
+        tmp_path / "fonts" / "comic.ttf"
     ).read_text() == "data of 2:/dev/stdout"
+
+
+def test_attachments_with_one_name_are_numbered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[list[str]]
+) -> None:
+    monkeypatch.setitem(
+        INFO,
+        "attachments",
+        [
+            {"id": 1, "file_name": "font.ttf"},
+            {"id": 2, "file_name": "comic.ttf"},
+            {"id": 3, "file_name": "font.ttf"},
+        ],
+    )
+    extract_ass.extract_attachments(tmp_path / "a.mkv", tmp_path / "fonts")
+    assert sorted(p.name for p in (tmp_path / "fonts").iterdir()) == [
+        "1_font.ttf",
+        "3_font.ttf",
+        "comic.ttf",
+    ]
+
+
+def test_attachment_names_stay_in_the_output_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[list[str]]
+) -> None:
+    monkeypatch.setitem(
+        INFO, "attachments", [{"id": 1, "file_name": "../../evil.ttf"}]
+    )
+    extract_ass.extract_attachments(tmp_path / "a.mkv", tmp_path / "fonts")
+    assert [p.name for p in (tmp_path / "fonts").iterdir()] == ["evil.ttf"]
+    assert not (tmp_path / "evil.ttf").exists()
 
 
 def test_needs_a_subcommand(

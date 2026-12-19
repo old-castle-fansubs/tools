@@ -39,6 +39,12 @@ copy-ass-for-tl *args:
 extract-ass *args:
     @{{ run }} {{ quote(scripts / "extract-ass.py") }} "$@"
 
+# Pull the attachments (fonts) out of a .mkv, into -o (default: here)
+[group('subs')]
+[no-cd]
+extract-attachments *args:
+    @{{ run }} {{ quote(scripts / "extract-ass.py") }} attachments "$@"
+
 # Print the dialogue of .ass files as plain text
 [group('subs')]
 [no-cd]

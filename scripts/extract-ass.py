@@ -6,7 +6,9 @@
 
   subs FILE          write a subtitle track to stdout or -o
   attachments FILE   write every attachment into -o (default: here),
-                     numbered in the order they are stored
+                     under its own name; names stored more than once
+                     are numbered in the order they are stored
+                     (`oc extract-attachments FILE` for short)
 
 Needs mkvtoolnix.
 """
@@ -117,8 +119,16 @@ def extract_attachments(source_path: Path, output_dir: Path) -> None:
     info = get_info(source_path)
     if not info["attachments"]:
         raise ExtractionError(f'no attachments found in "{source_path}"')
-    for i, attachment in enumerate(info["attachments"]):
-        target_path = output_dir / f"{i + 1}_{attachment['file_name']}"
+    # the file decides the names: keep them inside the output directory
+    names = [
+        Path(a["file_name"]).name or "attachment" for a in info["attachments"]
+    ]
+    for i, (attachment, name) in enumerate(
+        zip(info["attachments"], names, strict=True)
+    ):
+        if names.count(name) > 1:
+            name = f"{i + 1}_{name}"
+        target_path = output_dir / name
         target_path.write_bytes(
             extract_attachment(source_path, attachment["id"])
         )
