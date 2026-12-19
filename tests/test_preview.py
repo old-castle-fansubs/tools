@@ -191,3 +191,51 @@ def test_a_failed_export_stops_the_preview(
     monkeypatch.setattr(preview.subprocess, "Popen", popen)
     with pytest.raises(SystemExit, match="couldn't export"):
         preview.export_bsub(path, tmp_path / "out")
+
+
+def test_mpv_crops_the_picture_when_asked() -> None:
+    command = preview.mpv_command(
+        Path("v.mkv"), [], Path("f"), None, None, [], "1440x1080+240+0"
+    )
+    assert command[:3] == ["mpv", "v.mkv", "--video-crop=1440x1080+240+0"]
+
+
+def test_video_crop_from_the_bsub_or_its_includes(tmp_path: Path) -> None:
+    (tmp_path / "common.bsub").write_text(
+        "[Script Info]\nVideo Crop: 1440:1080:240:0\n\n[Events]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "05.bsub").write_text(
+        "[Script Info]\nInclude: common.bsub\nLanguages: pl, en\n\n[Events]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "06.bsub").write_text(
+        "[Script Info]\nVideo Crop: 640:480:0:0\nInclude: common.bsub\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "07.bsub").write_text(
+        "[Script Info]\nLanguages: pl\n", encoding="utf-8"
+    )
+
+    assert preview.video_crop(tmp_path / "05.bsub") == "1440x1080+240+0"
+    assert preview.video_crop(tmp_path / "06.bsub") == "640x480+0+0"
+    assert preview.video_crop(tmp_path / "07.bsub") is None
+
+
+def test_a_bad_video_crop_stops_the_preview(tmp_path: Path) -> None:
+    path = tmp_path / "05.bsub"
+    path.write_text("[Script Info]\nVideo Crop: 1440x1080\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="W:H:X:Y"):
+        preview.video_crop(path)
+
+
+def test_includes_that_loop_end(tmp_path: Path) -> None:
+    (tmp_path / "a.bsub").write_text(
+        "[Script Info]\nInclude: b.bsub\n", encoding="utf-8"
+    )
+    (tmp_path / "b.bsub").write_text(
+        "[Script Info]\nInclude: a.bsub\n", encoding="utf-8"
+    )
+
+    assert preview.video_crop(tmp_path / "a.bsub") is None

@@ -21,8 +21,9 @@ baked in, as mux does. Chapters come from the first track's [chapter]
 lines, as mux makes them: a title starting with "#" is left out, and so
 is one starting with "$" (a hidden chapter in the release). mpv gets the
 fonts repo next to this one and $XDG_CONFIG_HOME/oc-fonts as its
-subtitle fonts; the system's fonts it finds itself. Arguments after EP
-go to mpv.
+subtitle fonts; the system's fonts it finds itself. A .bsub's Video
+Crop (W:H:X:Y, its own or an include's) crops the picture as the editor
+does. Arguments after EP go to mpv.
 
 Ctrl+R in mpv exports the .bsub files again and reloads every subtitle
 track, keeping the place and the track shown: save in bubblesub2, then
@@ -45,6 +46,8 @@ from tqdm import tqdm
 
 # what bubblesub2.export --progress says as each scripted line is done
 PROGRESS_RE = re.compile(r"progress (\d+) (\d+)")
+# a .bsub's Video Crop: W:H:X:Y
+CROP_RE = re.compile(r"(\d+):(\d+):(\d+):(\d+)")
 
 
 def xdg_dir(name: str, default: str) -> Path:
@@ -89,17 +92,49 @@ def get_video_path(episode: str) -> Path:
     raise SystemExit("No video file found")
 
 
-def bsub_languages(path: Path) -> list[str]:
-    """The languages a .bsub file has that mux knows, from its Script
-    Info's Languages."""
+def script_info(path: Path) -> dict[str, str]:
+    """The keys of a .bsub file's [Script Info]."""
+    info: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.startswith("[") and line.strip() != "[Script Info]":
             break
-        key, _, value = line.partition(":")
-        if key.strip() == "Languages":
-            codes = [code.strip() for code in value.split(",")]
-            return [code for code in codes if code in KNOWN_LANGUAGES]
-    return []
+        key, colon, value = line.partition(":")
+        if colon and not line.startswith(";"):
+            info.setdefault(key.strip(), value.strip())
+    return info
+
+
+def bsub_languages(path: Path) -> list[str]:
+    """The languages a .bsub file has that mux knows, from its Script
+    Info's Languages."""
+    codes = [
+        code.strip()
+        for code in script_info(path).get("Languages", "").split(",")
+    ]
+    return [code for code in codes if code in KNOWN_LANGUAGES]
+
+
+def video_crop(path: Path, seen: frozenset[Path] = frozenset()) -> str | None:
+    """A .bsub file's Video Crop (W:H:X:Y, as detect-crop prints it), its
+    own or else its includes', as mpv's --video-crop takes it (WxH+X+Y);
+    None without one."""
+    path = path.resolve()
+    if path in seen:
+        return None
+    info = script_info(path)
+    value = info.get("Video Crop")
+    if value is not None:
+        match = CROP_RE.fullmatch(value)
+        if match is None:
+            raise SystemExit(f"{path}: Video Crop {value!r} isn't W:H:X:Y")
+        width, height, x, y = match.groups()
+        return f"{width}x{height}+{x}+{y}"
+    for name in info.get("Include", "").split(","):
+        if name.strip():
+            found = video_crop(path.parent / name.strip(), seen | {path})
+            if found is not None:
+                return found
+    return None
 
 
 def export_command(path: Path, output_dir: Path) -> list[str]:
@@ -333,10 +368,12 @@ def mpv_command(
     chapters: Path | None,
     script: Path | None,
     extra: list[str],
+    crop: str | None = None,
 ) -> list[str]:
     return [
         "mpv",
         str(video),
+        *([f"--video-crop={crop}"] if crop else []),
         *(f"--sub-files-append={path}" for path in subs),
         "--sid=1",
         f"--sub-fonts-dir={fonts_dir}",
@@ -365,8 +402,10 @@ def main() -> None:
         fonts_dir.mkdir()
         subs: list[Path] = []
         exports: list[list[str]] = []
+        crop = None
         for path in get_subs_paths(args.ep):
             if path.suffix == ".bsub":
+                crop = crop or video_crop(path)
                 subs += export_bsub(path, exported_dir)
                 exports.append(export_command(path, exported_dir))
             else:
@@ -381,7 +420,7 @@ def main() -> None:
             chapters_path = Path(temp) / "chapters.txt"
             chapters_file(chapters, chapters_path)
         command = mpv_command(
-            video, subs, fonts_dir, chapters_path, script, extra
+            video, subs, fonts_dir, chapters_path, script, extra, crop
         )
         subprocess.run(command, check=False)
 
