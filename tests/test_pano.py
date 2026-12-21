@@ -164,3 +164,28 @@ def test_plate_leaves_a_crossing_cel_out() -> None:
     # where only three or four frames meet, the cel can be in two of them
     exact = np.abs(out.astype(int) - expected).max(axis=2) <= 1
     assert exact.mean() > 0.98
+
+
+def test_holds_refuses_a_shift_past_the_frame_both_ways() -> None:
+    frame = texture(80, 100)
+    assert not pano.holds(frame, frame, 150, -120)
+
+
+def test_write_jpeg_tries_again_when_turned_away(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+    real = pano.Path.write_bytes
+
+    def flaky(self, data: bytes) -> int:
+        calls.append(self)
+        if len(calls) == 1:
+            raise PermissionError("sshfs")
+        return real(self, data)
+
+    monkeypatch.setattr(pano.Path, "write_bytes", flaky)
+    monkeypatch.setattr(pano, "sleep", lambda _: None)
+    out = tmp_path / "shot.jpg"
+    pano.write_jpeg(out, np.zeros((8, 8, 3), np.uint8))
+    assert out.exists() and len(calls) == 2
+    assert not list(tmp_path.glob(".*.part"))

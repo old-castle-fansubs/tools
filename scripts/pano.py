@@ -68,6 +68,7 @@ import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import sleep
 
 import av
 import cv2
@@ -108,6 +109,8 @@ LAYER_SHARE = 1 / 4
 # the plate is said to be smudged
 PLATE_AGREE = 24
 MAX_COVERED = 0.03
+# how often to try writing a file a network mount turns away
+WRITE_TRIES = 5
 # the stitcher that hugin does the work in, and how much of the length
 # the frames lie along its panorama must keep
 STITCH_PANO = "stitch-pano"
@@ -336,7 +339,7 @@ def holds(prev: np.ndarray, cur: np.ndarray, dx: float, dy: float) -> bool:
     # camera, and the frame's place in the panorama, went the other way
     h, w = prev.shape
     ix, iy = round(dx), round(dy)
-    if (w - abs(ix)) * (h - abs(iy)) < MIN_SHARED * w * h:
+    if max(0, w - abs(ix)) * max(0, h - abs(iy)) < MIN_SHARED * w * h:
         return False
     a, b = shared(cur, prev, ix, iy)
     return float(np.median(np.abs(a - b))) < MAX_DIFF
@@ -917,8 +920,16 @@ def write_jpeg(path: Path, rgb: np.ndarray) -> None:
     # a new file put in place of the old: overwriting one in place
     # fails now and then on a network mount such as sshfs
     part = path.with_name(f".{path.name}.part")
-    part.write_bytes(data.tobytes())
-    part.replace(path)
+    for attempt in range(WRITE_TRIES):
+        try:
+            part.write_bytes(data.tobytes())
+            part.replace(path)
+            return
+        except PermissionError:
+            # sshfs turns writes away now and then, more so several at once
+            if attempt == WRITE_TRIES - 1:
+                raise
+            sleep(1 + attempt)
 
 
 def direction(pan: Pan) -> str:
