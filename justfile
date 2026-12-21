@@ -75,6 +75,12 @@ vobsub *args:
 detect-crop *args:
     @{{ run }} {{ quote(scripts / "detect-crop.py") }} "$@"
 
+# Find camera pans in a video and stitch them into panoramas
+[group('video')]
+[no-cd]
+pano *args:
+    @{{ run }} {{ quote(scripts / "pano.py") }} "$@"
+
 # Encode an episode's source video to a target size
 [group('video')]
 [no-cd]

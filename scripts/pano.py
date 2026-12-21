@@ -1,0 +1,998 @@
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "av==19.0.2",
+#     "numpy==2.5.5",
+#     "opencv-python-headless==5.1.0.95",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-25T00:00:00Z"
+# ///
+"""Find camera pans in a video and stitch each into a panorama.
+
+Reads every frame of VIDEO small and grey, works out how far the picture
+moved since the frame before, and takes a run of frames that keep moving
+the same way, far enough (--min-extent of the frame), as a pan. Cuts,
+zooms, fades and dissolves end a run; a few still frames inside one do
+not, as cels are often shot on twos. A fast pan of two or three frames
+counts as long as each step still overlaps the one before.
+
+For each pan it decodes a few frames at full size, about --overlap of a
+frame apart (every frame of a fast pan), and hands them to stitch-pano
+(~/dotfiles/bin/img), which finds control points with hugin, rotates
+and shifts the frames to fit, warps them to meet and blends the seams
+with enblend. Where it finds nothing to hold on to, as on flat cels,
+the frames are laid side by side at the offsets found here instead,
+each part of the picture taken from the frame whose centre lies
+nearest; --blend nearest does that for every pan. With --blend median
+two dozen frames of the pan are stacked and each pixel takes the
+median: for a pan that follows a character across a background, which
+leaves only the background.
+
+A pan smeared by motion blur, or whose frames disagree on more than a
+third of what they share (a dissolve, or animation too busy to stitch),
+is skipped; --force writes those too.
+
+Where layers slide apart (cels held still or running along while the
+background pans past them, or the planes of a multiplane shot) no
+stitch can line up both, so the frames are lined up on the slowest
+layer that moves, the background, and each pixel takes the median of
+two dozen of them: cels that cross the background drop out, leaving a
+plate of it. Its line says how much of the plate the cels still smudge,
+where fewer than half the frames agree, as a nearer plane that moves
+the whole way or a cel too big to move off what it covers. Each pan's line says how much its
+frames disagree: a character who walks along with the camera shows up
+more than once in the panorama, at 10-30%.
+
+Frames come from the video stream alone, so subtitle tracks never show.
+Black bars are found and cut off first. Panoramas are written to -o
+(default: here) as shot-VIDEO-TIME-pano.jpg, TIME being where the pan
+starts, as in the screenshots/ folders; --frames writes the frames used
+there too, as shot-VIDEO-TIME.jpg. --list only prints the pans found.
+
+  pano source/04.mkv -o pano/
+  pano source/04.mkv --start 0:05:00 --end 0:06:00 --list
+
+Takes about as long as a fifth of the video plays, and longer with
+hugin. Needs stitch-pano and hugin for the default --blend.
+"""
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import warnings
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import av
+import cv2
+import numpy as np
+
+# width of the frames the scan compares
+SCAN_WIDTH = 384
+# a step shorter than this, in scan pixels, counts as a still frame
+STILL = 0.75
+# the most still steps a pan may hold before it ends
+MAX_HOLD = 4
+# the median grey difference, of 255, at which two aligned frames stop
+# being the same picture
+MAX_DIFF = 10.0
+# the least spread of grey, of 255, a frame needs to be measured
+MIN_CONTRAST = 3.0
+# how much of the frame two steps must share to be compared at all
+MIN_SHARED = 0.3
+# a pan has to go at least this much of its path in one direction
+MIN_STRAIGHTNESS = 0.7
+# how much of what two frames used share may differ before the picture
+# counts as changing: a dissolve, or animation too busy to stitch
+MAX_DIFFERENT = 0.35
+# parallax: frames apart that layers are measured over, how far apart
+# two layers' speeds are (scan pixels a frame, or a share of the speed,
+# whichever is more), how strong the weaker
+# must be against the stronger, and in how much of the pan both show
+LAYER_GAP = 4
+# the most of the frame a pan may go between the frames compared
+LAYER_REACH = 0.25
+LAYER_APART = 0.75
+LAYER_APART_SHARE = 0.15
+LAYER_WEIGHT = 0.1
+LAYER_SHARE = 1 / 4
+# a background plate: how far, of 255, a frame may be from the median
+# and still agree with it, and how much of the plate may be left where
+# fewer than half the frames agree, as cels never moved off it, before
+# the plate is said to be smudged
+PLATE_AGREE = 24
+MAX_COVERED = 0.03
+# the stitcher that hugin does the work in, and how much of the length
+# the frames lie along its panorama must keep
+STITCH_PANO = "stitch-pano"
+HUGIN_SHARE = 0.8
+# frames a median takes
+MEDIAN_FRAMES = 24
+# a frame whose edges along the pan are this much fainter than across
+# it is smeared by motion blur
+BLUR_RATIO = 0.75
+
+
+@dataclass
+class Crop:
+    x: int
+    y: int
+    w: int
+    h: int
+
+    def scaled(self, sx: float, sy: float) -> "Crop":
+        return Crop(
+            round(self.x * sx),
+            round(self.y * sy),
+            round(self.w * sx),
+            round(self.h * sy),
+        )
+
+    def apply(self, img: np.ndarray) -> np.ndarray:
+        return img[self.y : self.y + self.h, self.x : self.x + self.w]
+
+
+@dataclass
+class Step:
+    """How far the picture moved between a frame and the one before."""
+
+    time: float
+    dx: float
+    dy: float
+    ok: bool
+
+    @property
+    def still(self) -> bool:
+        return abs(self.dx) < STILL and abs(self.dy) < STILL
+
+
+@dataclass
+class Pan:
+    times: list[float] = field(default_factory=list)
+    # position of each frame's picture, in scan pixels
+    xs: list[float] = field(default_factory=list)
+    ys: list[float] = field(default_factory=list)
+
+    @property
+    def start(self) -> float:
+        return self.times[0]
+
+    @property
+    def end(self) -> float:
+        return self.times[-1]
+
+
+def parse_time(text: str) -> float:
+    parts = [float(p) for p in text.split(":")]
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds
+
+
+def format_time(seconds: float) -> str:
+    ms = round(seconds * 1000)
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02}.{ms:03}"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("video", type=Path)
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("."),
+        help="folder for the panoramas (default: here)",
+    )
+    parser.add_argument("--start", type=parse_time, help="scan from here")
+    parser.add_argument("--end", type=parse_time, help="scan up to here")
+    parser.add_argument(
+        "--min-extent",
+        type=float,
+        default=0.25,
+        help="how far, in frames, a pan must go (default: 0.25)",
+    )
+    parser.add_argument(
+        "--overlap",
+        type=float,
+        default=0.5,
+        help="how much of a frame the frames used share (default: 0.5)",
+    )
+    parser.add_argument(
+        "--blend",
+        choices=["hugin", "nearest", "median"],
+        default="hugin",
+        help="stitch-pano (default); or, without hugin, the nearest"
+        " frame's pixels, or the median of many, which leaves a"
+        " character who crosses the pan out",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="write panoramas that look wrong too",
+    )
+    parser.add_argument(
+        "--frames",
+        action="store_true",
+        help="also write the frames each panorama was made of",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="only print the pans found",
+    )
+    return parser.parse_args()
+
+
+def open_video(
+    path: Path,
+) -> tuple[av.container.InputContainer, av.VideoStream]:
+    container = av.open(str(path))
+    stream = container.streams.video[0]
+    stream.thread_type = "AUTO"
+    return container, stream
+
+
+def frames(
+    path: Path,
+    start: float | None,
+    end: float | None,
+    fmt: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield (time, picture) for every frame from START to END."""
+    container, stream = open_video(path)
+    with container:
+        if start:
+            assert stream.time_base
+            container.seek(int(start / stream.time_base), stream=stream)
+        for frame in container.decode(stream):
+            time = frame.time
+            if time is None:
+                continue
+            if start is not None and time < start - 1e-3:
+                continue
+            if end is not None and time > end + 1e-3:
+                break
+            yield (
+                time,
+                frame.to_ndarray(format=fmt, width=width, height=height),
+            )
+
+
+def detect_crop(path: Path, size: tuple[int, int]) -> Crop:
+    """Find the picture inside the black bars, from frames across VIDEO."""
+    container, stream = open_video(path)
+    w, h = size
+    brightest = np.zeros((h, w), np.uint8)
+    with container:
+        duration = float(container.duration or 0) / av.time_base
+        assert stream.time_base
+        for i in range(1, 25):
+            container.seek(
+                int(duration * i / 25 / stream.time_base), stream=stream
+            )
+            frame = next(container.decode(stream))
+            img = frame.to_ndarray(format="gray", width=w, height=h)
+            np.maximum(brightest, img, out=brightest)
+    cols = np.flatnonzero(brightest.max(axis=0) > 40)
+    rows = np.flatnonzero(brightest.max(axis=1) > 40)
+    if not len(cols) or not len(rows):
+        return Crop(0, 0, w, h)
+    # a pixel more off each side, for the soft edge of the bars
+    x0, x1 = cols[0] + 1, cols[-1]
+    y0, y1 = rows[0] + 1, rows[-1]
+    return Crop(int(x0), int(y0), int(x1 - x0), int(y1 - y0))
+
+
+def shared(
+    a: np.ndarray, b: np.ndarray, dx: int, dy: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The parts of A and B that show the same place, A's pixel (x, y)
+    being B's (x - dx, y - dy)."""
+    h, w = a.shape[:2]
+    ax0, ax1 = max(0, dx), min(w, w + dx)
+    ay0, ay1 = max(0, dy), min(h, h + dy)
+    return (
+        a[ay0:ay1, ax0:ax1],
+        b[ay0 - dy : ay1 - dy, ax0 - dx : ax1 - dx],
+    )
+
+
+def measure(
+    prev: np.ndarray, cur: np.ndarray, window: np.ndarray
+) -> tuple[float, float, bool]:
+    """How far the picture in CUR moved from PREV, and if that holds."""
+    # a fade to black, or a flat colour, shows no motion to measure
+    if prev.std() < MIN_CONTRAST or cur.std() < MIN_CONTRAST:
+        return 0.0, 0.0, False
+    (dx, dy), _ = cv2.phaseCorrelate(prev, cur, window)
+    if holds(prev, cur, dx, dy):
+        return dx, dy, True
+    # a fast pan weakens the true peak under the window: try the next
+    for px, py, _ in peaks(prev, cur, window)[1:]:
+        if holds(prev, cur, px, py):
+            return float(px), float(py), True
+    return dx, dy, False
+
+
+def holds(prev: np.ndarray, cur: np.ndarray, dx: float, dy: float) -> bool:
+    """Whether CUR is PREV with its picture moved by (dx, dy)."""
+    # what was at (x, y) in PREV is at (x + dx, y + dy) in CUR; the
+    # camera, and the frame's place in the panorama, went the other way
+    h, w = prev.shape
+    ix, iy = round(dx), round(dy)
+    if (w - abs(ix)) * (h - abs(iy)) < MIN_SHARED * w * h:
+        return False
+    a, b = shared(cur, prev, ix, iy)
+    return float(np.median(np.abs(a - b))) < MAX_DIFF
+
+
+def scan(
+    path: Path, start: float | None, end: float | None, crop: Crop
+) -> Iterator[Step]:
+    window = cv2.createHanningWindow((crop.w, crop.h), cv2.CV_32F)
+    prev: np.ndarray | None = None
+    _, stream = open_video(path)
+    w = SCAN_WIDTH
+    h = round(w * stream.height / stream.width)
+    del stream
+    for time, img in frames(path, start, end, "gray", w, h):
+        cur = crop.apply(img).astype(np.float32)
+        if prev is None:
+            yield Step(time, 0, 0, False)
+        else:
+            dx, dy, ok = measure(prev, cur, window)
+            yield Step(time, dx, dy, ok)
+        prev = cur
+
+
+def find_pans(
+    steps: Iterator[Step], crop: Crop, min_extent: float
+) -> Iterator[Pan]:
+    def close(pan: Pan) -> Pan | None:
+        # drop the still frames the run ended on
+        while len(pan.times) > 2 and (
+            abs(pan.xs[-1] - pan.xs[-2]) < STILL
+            and abs(pan.ys[-1] - pan.ys[-2]) < STILL
+        ):
+            for lst in (pan.times, pan.xs, pan.ys):
+                lst.pop()
+        if len(pan.times) < 2:
+            return None
+        ex = (max(pan.xs) - min(pan.xs)) / crop.w
+        ey = (max(pan.ys) - min(pan.ys)) / crop.h
+        if max(ex, ey) < min_extent:
+            return None
+        path = sum(
+            np.hypot(x1 - x0, y1 - y0)
+            for x0, x1, y0, y1 in zip(
+                pan.xs, pan.xs[1:], pan.ys, pan.ys[1:], strict=False
+            )
+        )
+        net = np.hypot(pan.xs[-1] - pan.xs[0], pan.ys[-1] - pan.ys[0])
+        if net < MIN_STRAIGHTNESS * path:
+            return None
+        return pan
+
+    pan: Pan | None = None
+    hold = 0
+    last_time = 0.0
+    for step in steps:
+        moving = step.ok and not step.still
+        if pan is not None:
+            if moving or (step.ok and hold < MAX_HOLD):
+                hold = 0 if moving else hold + 1
+                # the camera goes against the picture
+                pan.times.append(step.time)
+                pan.xs.append(pan.xs[-1] - step.dx)
+                pan.ys.append(pan.ys[-1] - step.dy)
+                last_time = step.time
+                continue
+            if found := close(pan):
+                yield found
+            pan = None
+        if moving:
+            pan = Pan([last_time, step.time], [0.0, -step.dx], [0.0, -step.dy])
+            hold = 0
+        last_time = step.time
+    if pan is not None and (found := close(pan)):
+        yield found
+
+
+def pick(pan: Pan, crop: Crop, overlap: float) -> list[int]:
+    """Frames of PAN about OVERLAP of a frame apart, first and last too."""
+    chosen = [0]
+    gap = 1 - overlap
+    for i in range(1, len(pan.times)):
+        far_x = abs(pan.xs[i] - pan.xs[chosen[-1]]) / crop.w
+        far_y = abs(pan.ys[i] - pan.ys[chosen[-1]]) / crop.h
+        if max(far_x, far_y) >= gap:
+            # the frame before still shared enough; past the first,
+            # this one is the furthest that does
+            if i - 1 > chosen[-1]:
+                chosen.append(i - 1)
+            else:
+                chosen.append(i)
+    if chosen[-1] != len(pan.times) - 1:
+        chosen.append(len(pan.times) - 1)
+    return chosen
+
+
+def refine(a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> tuple[int, int]:
+    """Correct the offset of B's picture from A's, found at scan size."""
+    ga = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gb = cv2.cvtColor(b, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # B's picture sits at (dx, dy) from A's: B's pixel (x, y) is A's
+    # (x + dx, y + dy)
+    sa, sb = shared(ga, gb, dx, dy)
+    if min(sa.shape) < 16:
+        return dx, dy
+    window = cv2.createHanningWindow((sa.shape[1], sa.shape[0]), cv2.CV_32F)
+    (rx, ry), response = cv2.phaseCorrelate(sa, sb, window)
+    if response < 0.05 or abs(rx) > 16 or abs(ry) > 16:
+        return dx, dy
+    return dx - round(rx), dy - round(ry)
+
+
+def largest_rect(mask: np.ndarray) -> tuple[int, int, int, int]:
+    """The largest rectangle of MASK that is all set, as x, y, w, h."""
+    best = (0, 0, 0, 0)
+    heights = np.zeros(mask.shape[1], int)
+    for y, row in enumerate(mask):
+        heights = np.where(row, heights + 1, 0)
+        stack: list[int] = []
+        for x in range(len(heights) + 1):
+            hx = heights[x] if x < len(heights) else 0
+            while stack and heights[stack[-1]] >= hx:
+                top = heights[stack.pop()]
+                left = stack[-1] + 1 if stack else 0
+                if top * (x - left) > best[2] * best[3]:
+                    best = (left, y - top + 1, x - left, int(top))
+            stack.append(x)
+    return best
+
+
+def compose(
+    images: list[np.ndarray], xs: list[int], ys: list[int], blend: str
+) -> np.ndarray:
+    h, w = images[0].shape[:2]
+    x0, y0 = min(xs), min(ys)
+    xs = [x - x0 for x in xs]
+    ys = [y - y0 for y in ys]
+    cw, ch = max(xs) + w, max(ys) + h
+
+    covered = np.zeros((ch, cw), bool)
+    for x, y in zip(xs, ys, strict=True):
+        covered[y : y + h, x : x + w] = True
+
+    if blend == "median":
+        stack = np.full((len(images), ch, cw, 3), np.nan, np.float32)
+        for i, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
+            stack[i, y : y + h, x : x + w] = img
+        with warnings.catch_warnings():
+            # the corners no frame showed, cut off below
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out = np.nanmedian(stack, axis=0)
+        canvas = np.nan_to_num(out).astype(np.uint8)
+    else:
+        canvas = np.zeros((ch, cw, 3), np.uint8)
+        best = np.full((ch, cw), np.inf, np.float32)
+        gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
+        # normalised distance from the centre, so a frame's picture
+        # wins near its middle whichever way the pan goes
+        dist = ((gx - w / 2) / w) ** 2 + ((gy - h / 2) / h) ** 2
+        for img, x, y in zip(images, xs, ys, strict=True):
+            region = best[y : y + h, x : x + w]
+            nearer = dist < region
+            region[nearer] = dist[nearer]
+            canvas[y : y + h, x : x + w][nearer] = img[nearer]
+
+    # cut off the corners no frame showed, in blocks of 8 pixels that
+    # are all covered
+    padded = np.zeros((-(-ch // 8) * 8, -(-cw // 8) * 8), bool)
+    padded[:ch, :cw] = covered
+    blocks = padded.reshape(padded.shape[0] // 8, 8, -1, 8).all(axis=(1, 3))
+    rx, ry, rw, rh = largest_rect(blocks)
+    return canvas[ry * 8 : (ry + rh) * 8, rx * 8 : (rx + rw) * 8]
+
+
+def disagreement(a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> float:
+    """How much of what A and B share differs: something moving in the
+    frame, or a dissolve. B's picture sits at (dx, dy) from A's."""
+    ga = cv2.GaussianBlur(cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), (9, 9), 0)
+    gb = cv2.GaussianBlur(cv2.cvtColor(b, cv2.COLOR_RGB2GRAY), (9, 9), 0)
+    sa, sb = shared(ga, gb, dx, dy)
+    if not sa.size:
+        return 1.0
+    diff = cv2.absdiff(sa, sb)
+    return float(np.mean(diff > 30))
+
+
+def blurred(img: np.ndarray, horizontal: bool) -> bool:
+    """Whether IMG is smeared along the pan, as in a whip pan."""
+    grey = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx = float(np.mean(np.abs(cv2.Sobel(grey, cv2.CV_32F, 1, 0))))
+    gy = float(np.mean(np.abs(cv2.Sobel(grey, cv2.CV_32F, 0, 1))))
+    along, across = (gx, gy) if horizontal else (gy, gx)
+    return along < BLUR_RATIO * across
+
+
+def peaks(
+    a: np.ndarray, b: np.ndarray, window: np.ndarray, count: int = 5
+) -> list[tuple[int, int, float]]:
+    """The strongest shifts from A to B, as (dx, dy, strength): one for
+    each layer that moves its own way, as cv2.phaseCorrelate finds one."""
+    fa = np.fft.fft2(a * window)
+    fb = np.fft.fft2(b * window)
+    cross = fb * np.conj(fa)
+    cross /= np.abs(cross) + 1e-9
+    surface = np.fft.fftshift(np.real(np.fft.ifft2(cross))).astype(np.float32)
+    surface = cv2.GaussianBlur(surface, (3, 3), 0)
+    cy, cx = surface.shape[0] // 2, surface.shape[1] // 2
+    found = []
+    for _ in range(count):
+        y, x = np.unravel_index(int(np.argmax(surface)), surface.shape)
+        found.append((int(x) - cx, int(y) - cy, float(surface[y, x])))
+        surface[max(0, y - 3) : y + 4, max(0, x - 3) : x + 4] = -1
+    return found
+
+
+def parallax(
+    greys: list[np.ndarray], speed: float = 0.0
+) -> list[tuple[float, float]]:
+    """The speeds, in scan pixels a frame, of layers that move apart
+    through the pan, as cels over a background or the planes of a
+    multiplane shot; none when the picture moves as one, or too fast
+    (SPEED, a share of the frame a frame) to tell."""
+    gap = LAYER_GAP
+    if speed > 0:
+        # frames far enough apart to measure, close enough to overlap
+        gap = min(LAYER_GAP, int(LAYER_REACH / speed))
+        if gap < 2:
+            return []
+    samples = range(0, len(greys) - gap, 2)
+    if len(samples) < 4:
+        return []
+    h, w = greys[0].shape
+    window = cv2.createHanningWindow((w, h), cv2.CV_64F)
+    # (vx, vy, weight) of each layer, and the samples it shows in
+    layers: list[list[float]] = []
+    seen: list[set[int]] = []
+    for k, i in enumerate(samples):
+        found = peaks(greys[i], greys[i + gap], window)
+        top = found[0][2]
+        for dx, dy, strength in found:
+            if strength < 0.3 * top:
+                continue
+            vx, vy = dx / gap, dy / gap
+            for layer, where in zip(layers, seen, strict=True):
+                # a pan that speeds up is still one layer
+                apart = max(
+                    LAYER_APART,
+                    LAYER_APART_SHARE * np.hypot(layer[0], layer[1]),
+                )
+                if abs(layer[0] - vx) <= apart and abs(layer[1] - vy) <= apart:
+                    total = layer[2] + strength
+                    layer[0] = (layer[0] * layer[2] + vx * strength) / total
+                    layer[1] = (layer[1] * layer[2] + vy * strength) / total
+                    layer[2] = total
+                    where.add(k)
+                    break
+            else:
+                layers.append([vx, vy, strength])
+                seen.append({k})
+    order = sorted(range(len(layers)), key=lambda k: -layers[k][2])
+    layers = [layers[k] for k in order]
+    seen = [seen[k] for k in order]
+    strongest = layers[0][2]
+    for a in range(len(layers)):
+        for b in range(a + 1, len(layers)):
+            weaker = min(layers[a][2], layers[b][2])
+            together = len(seen[a] & seen[b])
+            if (
+                weaker >= LAYER_WEIGHT * strongest
+                and together >= LAYER_SHARE * len(samples)
+            ):
+                return [
+                    (layers[a][0], layers[a][1]),
+                    (layers[b][0], layers[b][1]),
+                ]
+    return []
+
+
+def follow(
+    greys: list[np.ndarray], keys: list[int], speed: tuple[float, float]
+) -> dict[int, tuple[float, float]]:
+    """Where the layer moving at SPEED puts each frame of KEYS, in scan
+    pixels: for each frame, the shift from the frame before nearest to
+    what that speed makes of the frames between."""
+    h, w = greys[0].shape
+    window = cv2.createHanningWindow((w, h), cv2.CV_64F)
+    vx, vy = speed
+    pos = {keys[0]: (0.0, 0.0)}
+    for prev, cur in zip(keys, keys[1:], strict=False):
+        gap = cur - prev
+        ex, ey = vx * gap, vy * gap
+        # slack for a layer shot on twos or threes
+        slack = max(2.0, 0.3 * np.hypot(ex, ey)) + 2 * np.hypot(vx, vy)
+        near = [
+            (np.hypot(dx - ex, dy - ey), dx, dy)
+            for dx, dy, _ in peaks(greys[prev], greys[cur], window, 8)
+            if np.hypot(dx - ex, dy - ey) <= slack
+        ]
+        dx, dy = (min(near)[1], min(near)[2]) if near else (ex, ey)
+        # the frame goes against its picture
+        pos[cur] = (pos[prev][0] - dx, pos[prev][1] - dy)
+    return pos
+
+
+def refine_near(
+    a: np.ndarray, b: np.ndarray, dx: int, dy: int, reach: int = 12
+) -> tuple[int, int]:
+    """As refine, but taking the correction nearest none, so the layer
+    already followed stays the one lined up."""
+    ga = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY).astype(np.float64)
+    gb = cv2.cvtColor(b, cv2.COLOR_RGB2GRAY).astype(np.float64)
+    sa, sb = shared(ga, gb, dx, dy)
+    if min(sa.shape) < 32:
+        return dx, dy
+    window = cv2.createHanningWindow((sa.shape[1], sa.shape[0]), cv2.CV_64F)
+    near = [
+        (np.hypot(rx, ry), rx, ry)
+        for rx, ry, _ in peaks(sa, sb, window, 8)
+        if abs(rx) <= reach and abs(ry) <= reach
+    ]
+    if not near:
+        return dx, dy
+    _, rx, ry = min(near)
+    return dx - rx, dy - ry
+
+
+def plate(
+    images: list[np.ndarray], xs: list[int], ys: list[int]
+) -> tuple[np.ndarray, float]:
+    """The median of IMAGES laid at XS, YS, cut to where at least three
+    frames show, and how much of it the frames do not agree on: what
+    cels moving across the background left behind."""
+    h, w = images[0].shape[:2]
+    x0, y0 = min(xs), min(ys)
+    xs = [x - x0 for x in xs]
+    ys = [y - y0 for y in ys]
+    cw, ch = max(xs) + w, max(ys) + h
+    canvas = np.zeros((ch, cw, 3), np.uint8)
+    count = np.zeros((ch, cw), np.int32)
+    agree = np.zeros((ch, cw), np.float32)
+    # a band of rows at a time, to keep the stack small
+    band = 64
+    for top in range(0, ch, band):
+        bottom = min(ch, top + band)
+        stack = np.full((len(images), bottom - top, cw, 3), np.nan, np.float32)
+        for k, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
+            lo, hi = max(top, y), min(bottom, y + h)
+            if lo < hi:
+                stack[k, lo - top : hi - top, x : x + w] = img[lo - y : hi - y]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            median = np.nanmedian(stack, axis=0)
+        shown = ~np.isnan(stack[..., 0])
+        close = np.abs(stack - median).max(axis=3) <= PLATE_AGREE
+        count[top:bottom] = shown.sum(axis=0)
+        agree[top:bottom] = (close & shown).sum(axis=0) / np.maximum(
+            count[top:bottom], 1
+        )
+        canvas[top:bottom] = np.nan_to_num(median).astype(np.uint8)
+    enough = count >= 3
+    padded = np.zeros((-(-ch // 8) * 8, -(-cw // 8) * 8), bool)
+    padded[:ch, :cw] = enough
+    blocks = padded.reshape(padded.shape[0] // 8, 8, -1, 8).all(axis=(1, 3))
+    rx, ry, rw, rh = largest_rect(blocks)
+    area = np.s_[ry * 8 : (ry + rh) * 8, rx * 8 : (rx + rw) * 8]
+    covered = float(np.mean(agree[area] < 0.5)) if rw and rh else 1.0
+    return canvas[area], covered
+
+
+@dataclass
+class Result:
+    pano: np.ndarray | None
+    # how much of what the frames share differs, at worst
+    different: float
+    reason: str
+    used: list[tuple[float, np.ndarray]]
+    note: str = ""
+
+
+def stitch(
+    video: Path,
+    pan: Pan,
+    chosen: list[int],
+    crop: Crop,
+    scale: tuple[float, float],
+    blend: str,
+    min_extent: float,
+    force: bool,
+) -> Result:
+    full = crop.scaled(*scale)
+    n = len(pan.times)
+    # enough frames for a median, few enough to stack in memory
+    sampled = {
+        round(i * (n - 1) / (MEDIAN_FRAMES - 1)) for i in range(MEDIAN_FRAMES)
+    }
+    wanted = set(chosen) | sampled
+    times = {round(pan.times[i], 3): i for i in wanted}
+    got: dict[int, np.ndarray] = {}
+    greys: list[np.ndarray] = []
+    for time, img in frames(video, pan.start, pan.end, "rgb24"):
+        picture = full.apply(img)
+        small = cv2.resize(
+            picture, (crop.w, crop.h), interpolation=cv2.INTER_AREA
+        )
+        greys.append(
+            cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float64)
+        )
+        if (i := times.get(round(time, 3))) is not None:
+            got[i] = picture.copy()
+    order = sorted(got)
+    pos: dict[int, tuple[int, int]] = {
+        order[0]: (
+            round(pan.xs[order[0]] * scale[0]),
+            round(pan.ys[order[0]] * scale[1]),
+        )
+    }
+    # line each frame up with the one before, at full size
+    for prev, cur in zip(order, order[1:], strict=False):
+        guess_x = round((pan.xs[cur] - pan.xs[prev]) * scale[0])
+        guess_y = round((pan.ys[cur] - pan.ys[prev]) * scale[1])
+        dx, dy = refine(got[prev], got[cur], guess_x, guess_y)
+        pos[cur] = (pos[prev][0] + dx, pos[prev][1] + dy)
+    used = [(pan.times[i], got[i]) for i in chosen]
+
+    horizontal = direction(pan) in ("left", "right")
+    worst = max(
+        disagreement(
+            got[a], got[b], pos[b][0] - pos[a][0], pos[b][1] - pos[a][1]
+        )
+        for a, b in zip(chosen, chosen[1:], strict=False)
+    )
+    h, w = full.h, full.w
+
+    def too_small(img: np.ndarray) -> bool:
+        return max(img.shape[1] / w, img.shape[0] / h) < 1 + min_extent
+
+    reason = ""
+    # how far, as a share of the frame, the pan goes in a frame
+    speed = max(
+        (max(pan.xs) - min(pan.xs)) / crop.w,
+        (max(pan.ys) - min(pan.ys)) / crop.h,
+    ) / max(1, n - 1)
+    layers = parallax(greys, speed)
+    if sum(blurred(img, horizontal) for _, img in used) * 2 > len(used):
+        reason = "smeared by motion blur"
+    elif layers:
+        speeds = " and ".join(
+            f"{np.hypot(vx, vy) * scale[0]:.0f}" for vx, vy in layers
+        )
+        reason = f"layers move apart ({speeds} px a frame)"
+        if not force:
+            # the background is the slowest layer that moves; one
+            # that holds still is a cel
+            moving = [v for v in layers if np.hypot(*v) >= STILL / 2]
+            if not moving:
+                return Result(None, worst, reason, used)
+            speed = min(moving, key=lambda v: np.hypot(*v))
+            keys = sorted(sampled)
+            scan_pos = follow(greys, keys, speed)
+            at = {
+                keys[0]: (
+                    round(scan_pos[keys[0]][0] * scale[0]),
+                    round(scan_pos[keys[0]][1] * scale[1]),
+                )
+            }
+            for prev, cur in zip(keys, keys[1:], strict=False):
+                dx, dy = refine_near(
+                    got[prev],
+                    got[cur],
+                    round((scan_pos[cur][0] - scan_pos[prev][0]) * scale[0]),
+                    round((scan_pos[cur][1] - scan_pos[prev][1]) * scale[1]),
+                )
+                at[cur] = (at[prev][0] + dx, at[prev][1] + dy)
+            pano, covered = plate(
+                [got[i] for i in keys],
+                [at[i][0] for i in keys],
+                [at[i][1] for i in keys],
+            )
+            if too_small(pano):
+                return Result(
+                    None,
+                    worst,
+                    f"{reason}, and the background plate is too small",
+                    used,
+                )
+            return Result(
+                pano,
+                worst,
+                "",
+                used,
+                note=f"{reason}: a background plate, cels left out"
+                + (
+                    f", though they smudge {covered:.0%} of it"
+                    if covered > MAX_COVERED
+                    else ""
+                ),
+            )
+    elif worst > MAX_DIFFERENT:
+        reason = "the picture changes: a dissolve, or busy animation"
+    if reason and not force:
+        return Result(None, worst, reason, used)
+
+    pano: np.ndarray | None = None
+    if blend == "hugin":
+        pano, failure = hugin([got[i] for i in chosen])
+        # hugin leaves out frames it finds nothing to join by, as plain
+        # dark cels, and stitches the rest without a word
+        span_x = max(pos[i][0] for i in chosen) - min(
+            pos[i][0] for i in chosen
+        )
+        span_y = max(pos[i][1] for i in chosen) - min(
+            pos[i][1] for i in chosen
+        )
+        if span_x / w >= span_y / h:
+            got_len, want_len = (
+                (pano.shape[1] if pano is not None else 0),
+                w + span_x,
+            )
+        else:
+            got_len, want_len = (
+                (pano.shape[0] if pano is not None else 0),
+                h + span_y,
+            )
+        if pano is not None and got_len < HUGIN_SHARE * want_len:
+            pano, failure = None, f"{STITCH_PANO} left frames out"
+        if pano is None:
+            reason = f"{failure}; laid side by side instead"
+            blend = "nearest"
+    if pano is None:
+        keys = sorted(sampled & set(got)) if blend == "median" else chosen
+        pano = compose(
+            [got[i] for i in keys],
+            [pos[i][0] for i in keys],
+            [pos[i][1] for i in keys],
+            blend,
+        )
+    if not reason and too_small(pano):
+        reason = "too little left once the corners are cut off"
+        if not force:
+            return Result(None, worst, reason, used)
+    return Result(pano, worst, reason, used)
+
+
+def hugin(images: list[np.ndarray]) -> tuple[np.ndarray | None, str]:
+    """Stitch IMAGES with stitch-pano: hugin's control points, rotation
+    and shift, a warp to make them meet, and enblend's seams."""
+    if not shutil.which(STITCH_PANO):
+        return None, f"{STITCH_PANO} is not on PATH"
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        paths = []
+        for k, img in enumerate(images):
+            path = folder / f"{k:03}.png"
+            cv2.imwrite(str(path), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+            paths.append(str(path))
+        out = folder / "pano.png"
+        result = subprocess.run(
+            [STITCH_PANO, "-o", str(out), *paths],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode or not out.exists():
+            return None, f"{STITCH_PANO} failed"
+        pano = cv2.imread(str(out), cv2.IMREAD_COLOR)
+        if pano is None:
+            return None, f"{STITCH_PANO} wrote nothing readable"
+        return cv2.cvtColor(pano, cv2.COLOR_BGR2RGB), ""
+
+
+def write_jpeg(path: Path, rgb: np.ndarray) -> None:
+    ok, data = cv2.imencode(
+        ".jpg",
+        cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+        [cv2.IMWRITE_JPEG_QUALITY, 95],
+    )
+    if not ok:
+        raise RuntimeError(f"cannot encode {path}")
+    # a new file put in place of the old: overwriting one in place
+    # fails now and then on a network mount such as sshfs
+    part = path.with_name(f".{path.name}.part")
+    part.write_bytes(data.tobytes())
+    part.replace(path)
+
+
+def direction(pan: Pan) -> str:
+    dx = pan.xs[-1] - pan.xs[0]
+    dy = pan.ys[-1] - pan.ys[0]
+    if abs(dx) >= abs(dy):
+        return "right" if dx > 0 else "left"
+    return "down" if dy > 0 else "up"
+
+
+def main() -> None:
+    args = parse_args()
+    _, stream = open_video(args.video)
+    sw = SCAN_WIDTH
+    sh = round(sw * stream.height / stream.width)
+    scale = (stream.width / sw, stream.height / sh)
+    del stream
+
+    crop = detect_crop(args.video, (sw, sh))
+    pans = find_pans(
+        scan(args.video, args.start, args.end, crop), crop, args.min_extent
+    )
+    if not args.list:
+        args.output.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r"[/\\]", "_", args.video.name)
+    found = written = 0
+    for pan in pans:
+        found += 1
+        chosen = pick(pan, crop, args.overlap)
+        extent = max(
+            (max(pan.xs) - min(pan.xs)) / crop.w,
+            (max(pan.ys) - min(pan.ys)) / crop.h,
+        )
+        line = (
+            f"{format_time(pan.start)}-{format_time(pan.end)}"
+            f" {direction(pan):5} {1 + extent:.2f} frames wide,"
+            f" {len(pan.times)} frames"
+        )
+        if args.list:
+            print(line, flush=True)
+            continue
+        result = stitch(
+            args.video,
+            pan,
+            chosen,
+            crop,
+            scale,
+            args.blend,
+            args.min_extent,
+            args.force,
+        )
+        line += f", {result.different:.0%} differs"
+        if result.pano is None:
+            print(f"{line}: skipped, {result.reason}", flush=True)
+            continue
+        out = args.output / f"shot-{name}-{format_time(pan.start)}-pano.jpg"
+        write_jpeg(out, result.pano)
+        written += 1
+        note = f", though {result.reason}" if result.reason else ""
+        if result.note:
+            note += f", {result.note}"
+        print(
+            f"{line}: {out.name}, {len(result.used)} frames used{note}",
+            flush=True,
+        )
+        if args.frames:
+            for time, img in result.used:
+                shot = args.output / f"shot-{name}-{format_time(time)}.jpg"
+                write_jpeg(shot, img)
+    if not found:
+        print("no pans found", file=sys.stderr)
+    elif not args.list:
+        print(f"{written} of {found} pans written", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

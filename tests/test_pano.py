@@ -1,0 +1,166 @@
+import cv2
+import numpy as np
+import pytest
+from loader import load
+
+pano = load("pano")
+
+CROP = pano.Crop(0, 0, 100, 80)
+
+
+def steps(*moves: tuple[float, float, bool]) -> list:
+    return [
+        pano.Step(i / 24, dx, dy, ok) for i, (dx, dy, ok) in enumerate(moves)
+    ]
+
+
+def texture(h: int, w: int, seed: int = 1, grain: int = 8) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    noise = rng.random((h // grain, w // grain)).astype(np.float32) * 255
+    return cv2.resize(noise, (w, h), interpolation=cv2.INTER_CUBIC)
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"),
+    [("0:05:13.688", 313.688), ("05:13", 313.0), ("42.5", 42.5)],
+)
+def test_parse_time(text: str, seconds: float) -> None:
+    assert pano.parse_time(text) == pytest.approx(seconds)
+
+
+def test_format_time_matches_the_screenshot_names() -> None:
+    assert pano.format_time(4370.2041) == "01:12:50.204"
+    assert pano.format_time(0) == "00:00:00.000"
+
+
+def test_measure_finds_the_shift() -> None:
+    world = texture(80, 200)
+    prev = world[:, 40:140].copy()
+    cur = world[:, 52:152].copy()
+    window = cv2.createHanningWindow((100, 80), cv2.CV_32F)
+    dx, dy, ok = pano.measure(prev, cur, window)
+    # the camera went right, so the picture went left
+    assert ok
+    assert dx == pytest.approx(-12, abs=0.5)
+    assert dy == pytest.approx(0, abs=0.5)
+
+
+def test_measure_refuses_a_cut() -> None:
+    prev = texture(80, 100)
+    cur = np.flipud(prev).copy()
+    window = cv2.createHanningWindow((100, 80), cv2.CV_32F)
+    assert not pano.measure(prev, cur, window)[2]
+
+
+def test_measure_refuses_a_black_frame() -> None:
+    black = np.zeros((80, 100), np.float32)
+    window = cv2.createHanningWindow((100, 80), cv2.CV_32F)
+    assert not pano.measure(black, black, window)[2]
+
+
+def test_a_pan_with_holds_is_one_pan() -> None:
+    moves = [(0, 0, False)] + [(-10, 0, True), (0, 0, True)] * 4
+    moves += [(0, 0, False)]
+    (found,) = pano.find_pans(iter(steps(*moves)), CROP, 0.25)
+    assert found.start == 0
+    # the hold it ended on is not part of it
+    assert found.xs[-1] == 40
+    assert len(found.times) == 8
+
+
+def test_a_fast_pan_of_two_steps_counts() -> None:
+    moves = [(0, 0, False), (-40, 0, True), (-40, 0, True), (0, 0, False)]
+    (found,) = pano.find_pans(iter(steps(*moves)), CROP, 0.25)
+    assert found.xs == [0, 40, 80]
+
+
+def test_too_short_and_shaking_are_not_pans() -> None:
+    short = [(0, 0, False), (-5, 0, True), (-5, 0, True)]
+    assert not list(pano.find_pans(iter(steps(*short)), CROP, 0.25))
+    shake = [(0, 0, False)] + [(-30, 0, True), (30, 0, True)] * 3
+    assert not list(pano.find_pans(iter(steps(*shake)), CROP, 0.25))
+
+
+def test_pick_keeps_frames_about_half_a_frame_apart() -> None:
+    pan = pano.Pan(
+        times=[i / 24 for i in range(11)],
+        xs=[i * 10.0 for i in range(11)],
+        ys=[0.0] * 11,
+    )
+    assert pano.pick(pan, CROP, 0.5) == [0, 4, 8, 10]
+
+
+def test_largest_rect() -> None:
+    mask = np.zeros((6, 8), bool)
+    mask[1:5, 0:6] = True
+    mask[0:3, 5:8] = True
+    assert pano.largest_rect(mask) == (0, 1, 6, 4)
+
+
+def test_compose_lays_frames_side_by_side() -> None:
+    world = np.dstack([texture(80, 260)] * 3).astype(np.uint8)
+    images = [world[:, x : x + 100] for x in (0, 80, 160)]
+    out = pano.compose(images, [0, 80, 160], [0, 0, 0], "nearest")
+    assert out.shape == (80, 256, 3)
+    assert np.array_equal(out, world[:, :256])
+
+
+def test_disagreement() -> None:
+    world = np.dstack([texture(80, 200)] * 3).astype(np.uint8)
+    a, b = world[:, :100], world[:, 50:150].copy()
+    assert pano.disagreement(a, b, 50, 0) == 0
+    b[:, :50] = 255 - b[:, :50]
+    assert pano.disagreement(a, b, 50, 0) > 0.5
+
+
+def layered(steps: int, fg_speed: float | None) -> list[np.ndarray]:
+    """A background that slides 3 pixels a frame, with a block of cel
+    over it at FG_SPEED, or none."""
+    world = texture(80, 400, grain=2)
+    cel = texture(40, 48, seed=2, grain=2)
+    greys = []
+    for t in range(steps):
+        frame = world[:, 3 * t : 3 * t + 100].astype(np.float64)
+        if fg_speed is not None:
+            x = 20 + round(fg_speed * t)
+            frame[20:60, x : x + 48] = cel
+        greys.append(frame)
+    return greys
+
+
+def test_parallax_finds_a_cel_over_a_moving_background() -> None:
+    layers = pano.parallax(layered(30, 0))
+    assert len(layers) == 2
+    speeds = sorted(abs(vx) for vx, _ in layers)
+    assert speeds == pytest.approx([0, 3], abs=0.5)
+
+
+def test_parallax_leaves_a_plain_pan_alone() -> None:
+    assert pano.parallax(layered(30, None)) == []
+
+
+def test_parallax_leaves_a_pan_that_turns_alone() -> None:
+    world = texture(300, 400)
+    greys = [world[0:80, 3 * t : 3 * t + 100] for t in range(16)]
+    greys += [world[3 * t : 3 * t + 80, 45:145] for t in range(1, 17)]
+    assert pano.parallax([g.astype(np.float64) for g in greys]) == []
+
+
+def test_plate_leaves_a_crossing_cel_out() -> None:
+    world = np.dstack([texture(80, 300, grain=2)] * 3).astype(np.uint8)
+    cel = np.full((30, 20, 3), 255, np.uint8)
+    images, xs = [], []
+    for t in range(12):
+        frame = world[:, 15 * t : 15 * t + 100].copy()
+        # the cel holds still on screen while the background pans
+        frame[25:55, 40:60] = cel
+        images.append(frame)
+        xs.append(15 * t)
+    out, covered = pano.plate(images, xs, [0] * 12)
+    assert covered < 0.03
+    # three frames show the background from x=30 to 235; in blocks of 8
+    assert out.shape[1] == 200
+    expected = world[:, 32:232].astype(int)
+    # where only three or four frames meet, the cel can be in two of them
+    exact = np.abs(out.astype(int) - expected).max(axis=2) <= 1
+    assert exact.mean() > 0.98
