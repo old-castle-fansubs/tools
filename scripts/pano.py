@@ -19,7 +19,8 @@ their black corners. Where layers slide apart (parallax), the median of
 many frames gives a clean background plate instead. Blurred or busy
 pans are skipped unless --force.
 
-Writes shot-VIDEO-TIME-pano.jpg to -o, TIME being where the pan starts.
+Writes shot-VIDEO-TIME-pano.jpg to -o, TIME being where the pan starts;
+plates the cels still smudge go to smudged/ in it.
 
   pano source/04.mkv -o pano/
   pano source/04.mkv --start 0:05:00 --end 0:06:00 --list
@@ -955,6 +956,8 @@ class Result:
     reason: str
     used: list[tuple[float, np.ndarray]]
     note: str = ""
+    # a background plate the cels still smudge, kept apart from the rest
+    smudged: bool = False
 
 
 def stitch(
@@ -1076,6 +1079,7 @@ def stitch(
                     if covered > MAX_COVERED
                     else ""
                 ),
+                smudged=covered > MAX_COVERED,
             )
     elif worst > MAX_DIFFERENT:
         reason = "the picture changes: a dissolve, or busy animation"
@@ -1239,14 +1243,17 @@ def main() -> None:
         if result.pano is None:
             print(f"{line}: skipped, {result.reason}", flush=True)
             continue
-        out = args.output / f"shot-{name}-{format_time(pan.start)}-pano.jpg"
+        folder = args.output / "smudged" if result.smudged else args.output
+        folder.mkdir(exist_ok=True)
+        out = folder / f"shot-{name}-{format_time(pan.start)}-pano.jpg"
         write_jpeg(out, result.pano)
         written += 1
         note = f", though {result.reason}" if result.reason else ""
         if result.note:
             note += f", {result.note}"
         print(
-            f"{line}: {out.name}, {len(result.used)} frames used{note}",
+            f"{line}: {out.relative_to(args.output)}, {len(result.used)}"
+            f" frames used{note}",
             flush=True,
         )
         if args.frames:
