@@ -80,8 +80,8 @@ SEAM_MISMATCH = 0.2
 # ghost, and goes to hugin first, whose warp joins layers that slide
 # apart, as a palm before a bay
 HUGIN_BELOW = 0.05
-# how far apart, as a share of the frame, frames handed to hugin are
-HUGIN_GAP = 0.5
+# how far apart, as a share of the frame, frames handed to hugin are at most
+HUGIN_STEP = 0.6
 # a pan whose frames grow or shrink this much over its course zooms,
 # which no shift can stitch; measured between ZOOM_FRAMES of them, at
 # ZOOM_WIDTH, from at least ZOOM_MATCHES features
@@ -1254,22 +1254,22 @@ def hugin_whole(
     size: tuple[int, int],
 ) -> tuple[np.ndarray | None, str]:
     """IMAGES, found at SPOTS, stitched by hugin, unless it left some of
-    them out: then None and why. Only frames HUGIN_GAP of a frame apart
-    go in, as enblend refuses frames that others cover over."""
+    them out: then None and why. Only frames up to HUGIN_STEP of a frame
+    apart go in, as enblend refuses frames that others cover over."""
     w, h = size
+
+    def far(a: int, b: int) -> float:
+        return max(
+            abs(spots[a][0] - spots[b][0]) / w,
+            abs(spots[a][1] - spots[b][1]) / h,
+        )
+
+    # each frame kept is the farthest from the last that still overlaps
+    # it by enough
     keep = [0]
     for i in range(1, len(spots)):
-        far = max(
-            abs(spots[i][0] - spots[keep[-1]][0]) / w,
-            abs(spots[i][1] - spots[keep[-1]][1]) / h,
-        )
-        if far >= HUGIN_GAP:
-            keep.append(i)
-        elif i == len(spots) - 1:
-            # the last frame, too close to the one before, takes its place
-            if len(keep) > 1:
-                keep[-1] = i
-            else:
+        if i == len(spots) - 1 or far(i + 1, keep[-1]) > HUGIN_STEP:
+            if far(i, keep[-1]) > 0:
                 keep.append(i)
     images = [images[i] for i in keep]
     spots = [spots[i] for i in keep]
