@@ -80,6 +80,8 @@ SEAM_MISMATCH = 0.2
 # ghost, and goes to hugin first, whose warp joins layers that slide
 # apart, as a palm before a bay
 HUGIN_BELOW = 0.05
+# how far apart, as a share of the frame, frames handed to hugin are
+HUGIN_GAP = 0.5
 # a pan whose frames grow or shrink this much over its course zooms,
 # which no shift can stitch; measured between ZOOM_FRAMES of them, at
 # ZOOM_WIDTH, from at least ZOOM_MATCHES features
@@ -1252,13 +1254,30 @@ def hugin_whole(
     size: tuple[int, int],
 ) -> tuple[np.ndarray | None, str]:
     """IMAGES, found at SPOTS, stitched by hugin, unless it left some of
-    them out: then None and why."""
+    them out: then None and why. Only frames HUGIN_GAP of a frame apart
+    go in, as enblend refuses frames that others cover over."""
+    w, h = size
+    keep = [0]
+    for i in range(1, len(spots)):
+        far = max(
+            abs(spots[i][0] - spots[keep[-1]][0]) / w,
+            abs(spots[i][1] - spots[keep[-1]][1]) / h,
+        )
+        if far >= HUGIN_GAP:
+            keep.append(i)
+        elif i == len(spots) - 1:
+            # the last frame, too close to the one before, takes its place
+            if len(keep) > 1:
+                keep[-1] = i
+            else:
+                keep.append(i)
+    images = [images[i] for i in keep]
+    spots = [spots[i] for i in keep]
     pano, failure = hugin(images)
     if pano is None:
         return None, failure
     # hugin leaves out frames it finds nothing to join by, as plain
     # dark cels, and stitches the rest without a word
-    w, h = size
     span_x = max(x for x, _ in spots) - min(x for x, _ in spots)
     span_y = max(y for _, y in spots) - min(y for _, y in spots)
     if span_x / w >= span_y / h:
