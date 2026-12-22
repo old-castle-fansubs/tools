@@ -69,6 +69,24 @@ DIAGONAL_FRAMES = 120
 KEEP_CORNERS = 0.8
 # the scale seams between frames are found at
 SEAM_SCALE = 0.25
+# how far either side of a seam frames are compared, and how much a
+# pixel may differ there before it counts against the seam
+SEAM_RING = np.ones((7, 7), np.uint8)
+SEAM_DIFF = 40
+# past this much of a seam disagreeing, as where layers slide apart,
+# hugin's warp is tried instead
+SEAM_MISMATCH = 0.2
+# a pan whose frames differ no more than this has nothing moving to
+# ghost, and goes to hugin first, whose warp joins layers that slide
+# apart, as a palm before a bay
+HUGIN_BELOW = 0.05
+# a pan whose frames grow or shrink this much over its course zooms,
+# which no shift can stitch; measured between ZOOM_FRAMES of them, at
+# ZOOM_WIDTH, from at least ZOOM_MATCHES features
+MAX_ZOOM = 0.1
+ZOOM_FRAMES = 8
+ZOOM_WIDTH = 480
+ZOOM_MATCHES = 20
 # how many pixels, roughly, frames fade over across a seam: too few to
 # show a moving cel through another
 FEATHER = 1.5
@@ -570,7 +588,16 @@ def cut(canvas: np.ndarray, covered: np.ndarray, corners: bool) -> np.ndarray:
 def compose(
     images: list[np.ndarray], xs: list[int], ys: list[int], blend: str
 ) -> np.ndarray:
+    return composed(images, xs, ys, blend)[0]
+
+
+def composed(
+    images: list[np.ndarray], xs: list[int], ys: list[int], blend: str
+) -> tuple[np.ndarray, float]:
+    """IMAGES laid at (XS, YS) by BLEND, cut to what they cover; and, for
+    seams, how much of the seams the frames disagree on."""
     h, w = images[0].shape[:2]
+    mismatch = 0.0
     x0, y0 = min(xs), min(ys)
     xs = [x - x0 for x in xs]
     ys = [y - y0 for y in ys]
@@ -581,7 +608,7 @@ def compose(
         covered[y : y + h, x : x + w] = True
 
     if blend == "seams":
-        canvas = seamed(images, xs, ys, (cw, ch))
+        canvas, mismatch = seamed(images, xs, ys, (cw, ch))
     elif blend == "median":
         stack = np.full((len(images), ch, cw, 3), np.nan, np.float32)
         for i, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
@@ -608,7 +635,7 @@ def compose(
         blended = total / np.maximum(weight, 1e-6)[..., None]
         canvas = np.rint(blended).clip(0, 255).astype(np.uint8)
 
-    return cut(canvas, covered, diagonal(xs, ys, w, h))
+    return cut(canvas, covered, diagonal(xs, ys, w, h)), mismatch
 
 
 Piece = tuple[np.ndarray, tuple[int, int], np.ndarray]
@@ -619,10 +646,10 @@ def seamed(
     xs: list[int],
     ys: list[int],
     size: tuple[int, int],
-) -> np.ndarray:
+) -> tuple[np.ndarray, float]:
     """IMAGES at (XS, YS) on a canvas of SIZE (w, h), each pixel from one
     of them, with seams between them where a graph cut finds they agree,
-    around what moves."""
+    around what moves; and how much of the seams they still disagree on."""
     if len(images) > DENSE:
         # the cut, which goes around what moves, runs between DENSE of
         # them; the rest only fill the edges those leave, each pixel
@@ -651,9 +678,26 @@ def seamed(
     total = np.zeros((size[1], size[0], 3), np.float32)
     weight = np.zeros((size[1], size[0]), np.float32)
     filled = np.zeros((size[1], size[0]), bool)
+    hard = np.zeros((size[1], size[0], 3), np.uint8)
+    edge, bad = 0, 0
     for img, (x, y), mask in pieces:
         h, w = mask.shape
-        take = (mask > 0) & ~filled[y : y + h, x : x + w]
+        before = filled[y : y + h, x : x + w].copy()
+        take = (mask > 0) & ~before
+        # how well this frame meets those laid before it, just along
+        # the seam: where it does not, as on a layer that slides past
+        # another, no cut can hide it
+        ring = (
+            (cv2.dilate(take.astype(np.uint8), SEAM_RING) > 0)
+            & before
+            & (mask > 0)
+            & ~take
+        )
+        if ring.any():
+            diff = cv2.absdiff(img, hard[y : y + h, x : x + w]).max(axis=-1)
+            edge += int(ring.sum())
+            bad += int((diff[ring] > SEAM_DIFF).sum())
+        hard[y : y + h, x : x + w][take] = img[take]
         filled[y : y + h, x : x + w] |= take
         soft = cv2.GaussianBlur(take.astype(np.float32), (0, 0), FEATHER)
         # no further than the frame shows, nor past its own mask's grow
@@ -661,7 +705,8 @@ def seamed(
         total[y : y + h, x : x + w] += img * soft[..., None]
         weight[y : y + h, x : x + w] += soft
     canvas = total / np.maximum(weight, 1e-6)[..., None]
-    return np.rint(canvas).clip(0, 255).astype(np.uint8)
+    out = np.rint(canvas).clip(0, 255).astype(np.uint8)
+    return out, bad / edge if edge else 0.0
 
 
 def cut_pieces(
@@ -1089,29 +1134,19 @@ def stitch(
     if reason and not force:
         return Result(None, worst, reason, used)
 
+    images = [got[i] for i in chosen]
+    spots = [pos[i] for i in chosen]
+    if blend in ("seams", "hugin") and not force:
+        if (grown := zoom(images)) > MAX_ZOOM:
+            return Result(None, worst, f"the camera zooms ({grown:.0%})", used)
+
     pano: np.ndarray | None = None
-    if blend == "hugin":
-        pano, failure = hugin([got[i] for i in chosen])
-        # hugin leaves out frames it finds nothing to join by, as plain
-        # dark cels, and stitches the rest without a word
-        span_x = max(pos[i][0] for i in chosen) - min(
-            pos[i][0] for i in chosen
-        )
-        span_y = max(pos[i][1] for i in chosen) - min(
-            pos[i][1] for i in chosen
-        )
-        if span_x / w >= span_y / h:
-            got_len, want_len = (
-                (pano.shape[1] if pano is not None else 0),
-                w + span_x,
-            )
-        else:
-            got_len, want_len = (
-                (pano.shape[0] if pano is not None else 0),
-                h + span_y,
-            )
-        if pano is not None and got_len < HUGIN_SHARE * want_len:
-            pano, failure = None, f"{STITCH_PANO} left frames out"
+    if blend == "seams" and worst <= HUGIN_BELOW:
+        pano, failure = hugin_whole(images, spots, (w, h))
+        if pano is None:
+            reason = f"{failure}; seamed instead"
+    elif blend == "hugin":
+        pano, failure = hugin_whole(images, spots, (w, h))
         if pano is None:
             if worst > MAX_DIFFERENT_UNHELD and not force:
                 # nothing for hugin to hold on to, and too much moving
@@ -1127,17 +1162,90 @@ def stitch(
             blend = "seams"
     if pano is None:
         keys = sorted(sampled & set(got)) if blend == "median" else chosen
-        pano = compose(
+        pano, mismatch = composed(
             [got[i] for i in keys],
             [pos[i][0] for i in keys],
             [pos[i][1] for i in keys],
             blend,
         )
+        if blend == "seams" and mismatch > SEAM_MISMATCH:
+            # layers that slide apart meet badly at any seam: hugin may
+            # warp them together
+            warped, failure = hugin_whole(images, spots, (w, h))
+            if warped is not None:
+                pano = warped
+                reason = (
+                    f"seams met badly ({mismatch:.0%}), so {STITCH_PANO}"
+                    " warped them"
+                )
+            elif not force:
+                return Result(
+                    None,
+                    worst,
+                    f"seams meet badly ({mismatch:.0%}), as where the"
+                    f" camera follows a character, and {failure}",
+                    used,
+                )
     if too_small(pano) and not force:
         return Result(
             None, worst, "too little left once the corners are cut off", used
         )
     return Result(pano, worst, reason, used)
+
+
+def zoom(images: list[np.ndarray]) -> float:
+    """How much the picture grows or shrinks from the first of IMAGES to
+    the last, at most along the way, from the scale of a similarity
+    fitted to features matched between neighbours."""
+    step = max(1, math.ceil(len(images) / ZOOM_FRAMES))
+    some = images[::step] + ([images[-1]] if (len(images) - 1) % step else [])
+    orb = cv2.ORB.create(1000)
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+    found = []
+    for img in some:
+        grey = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        f = ZOOM_WIDTH / grey.shape[1]
+        grey = cv2.resize(grey, (0, 0), fx=f, fy=f)
+        found.append(orb.detectAndCompute(grey, None))
+    total, worst = 0.0, 0.0
+    for (ka, da), (kb, db) in zip(found, found[1:], strict=False):
+        if da is None or db is None:
+            continue
+        matches = matcher.match(da, db)
+        if len(matches) < ZOOM_MATCHES:
+            continue
+        a = np.array([ka[m.queryIdx].pt for m in matches], np.float32)
+        b = np.array([kb[m.trainIdx].pt for m in matches], np.float32)
+        fit, inliers = cv2.estimateAffinePartial2D(a, b)
+        if fit is None or inliers.sum() < ZOOM_MATCHES:
+            continue
+        total += math.log(math.hypot(fit[0, 0], fit[1, 0]))
+        worst = max(worst, abs(total))
+    return math.exp(worst) - 1
+
+
+def hugin_whole(
+    images: list[np.ndarray],
+    spots: list[tuple[int, int]],
+    size: tuple[int, int],
+) -> tuple[np.ndarray | None, str]:
+    """IMAGES, found at SPOTS, stitched by hugin, unless it left some of
+    them out: then None and why."""
+    pano, failure = hugin(images)
+    if pano is None:
+        return None, failure
+    # hugin leaves out frames it finds nothing to join by, as plain
+    # dark cels, and stitches the rest without a word
+    w, h = size
+    span_x = max(x for x, _ in spots) - min(x for x, _ in spots)
+    span_y = max(y for _, y in spots) - min(y for _, y in spots)
+    if span_x / w >= span_y / h:
+        got_len, want_len = pano.shape[1], w + span_x
+    else:
+        got_len, want_len = pano.shape[0], h + span_y
+    if got_len < HUGIN_SHARE * want_len:
+        return None, f"{STITCH_PANO} left frames out"
+    return pano, ""
 
 
 def hugin(images: list[np.ndarray]) -> tuple[np.ndarray | None, str]:
