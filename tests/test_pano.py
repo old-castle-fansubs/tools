@@ -259,3 +259,16 @@ def test_halves_too_short_alone_make_a_pan_joined() -> None:
     assert not list(pano.find_pans(iter(steps[:4]), CROP, 0.25))
     (found,) = pano.find_pans(iter(steps), CROP, 0.25)
     assert max(found.xs) - min(found.xs) == pytest.approx(40, abs=0.5)
+
+
+def test_compose_keeps_a_diagonal_pan_whole() -> None:
+    world = np.dstack([texture(300, 300, grain=2)] * 3).astype(np.uint8)
+    spots = [(0, 0), (60, 50), (120, 100)]
+    images = [world[y : y + 80, x : x + 100] for x, y in spots]
+    out = pano.compose(
+        images, [x for x, _ in spots], [y for _, y in spots], "nearest"
+    )
+    # every frame's picture is there, the corners no frame showed black
+    assert out.shape == (180, 220, 3)
+    assert not out[0, -1].any() and not out[-1, 0].any()
+    assert np.array_equal(out[100:180, 120:220], world[100:180, 120:220])

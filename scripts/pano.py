@@ -88,6 +88,13 @@ MIN_CONTRAST = 3.0
 MIN_SHARED = 0.3
 # a pan has to go at least this much of its path in one direction
 MIN_STRAIGHTNESS = 0.7
+# how much of a panorama, across or along, cutting it to what every
+# frame shows must keep; past that, as on a diagonal pan, the corners
+# stay in, black
+KEEP_CORNERS = 0.8
+# how sharply frames laid side by side fade into each other: higher
+# keeps each to its middle, with a shorter cross-fade
+FADE_POWER = 2.0
 # the longest break, in seconds, that a pan is joined across
 JOIN_GAP = 3.0
 # how much of what two frames used share may differ before the picture
@@ -534,6 +541,28 @@ def largest_rect(mask: np.ndarray) -> tuple[int, int, int, int]:
     return best
 
 
+def cut(canvas: np.ndarray, covered: np.ndarray) -> np.ndarray:
+    """CANVAS cut to the largest rectangle COVERED all over, in blocks of
+    8 pixels, unless that keeps less than KEEP_CORNERS of what COVERED
+    spans either way, as on a diagonal pan: then all it spans, the
+    corners left black."""
+    rows, cols = np.nonzero(covered)
+    if not len(rows):
+        return canvas[:0, :0]
+    top, bottom = int(rows.min()), int(rows.max()) + 1
+    left, right = int(cols.min()), int(cols.max()) + 1
+    ch, cw = covered.shape
+    padded = np.zeros((-(-ch // 8) * 8, -(-cw // 8) * 8), bool)
+    padded[:ch, :cw] = covered
+    blocks = padded.reshape(padded.shape[0] // 8, 8, -1, 8).all(axis=(1, 3))
+    rx, ry, rw, rh = largest_rect(blocks)
+    if rw * 8 < KEEP_CORNERS * (right - left) or rh * 8 < KEEP_CORNERS * (
+        bottom - top
+    ):
+        return canvas[top:bottom, left:right]
+    return canvas[ry * 8 : (ry + rh) * 8, rx * 8 : (rx + rw) * 8]
+
+
 def compose(
     images: list[np.ndarray], xs: list[int], ys: list[int], blend: str
 ) -> np.ndarray:
@@ -555,28 +584,25 @@ def compose(
         # the corners no frame showed are cut off below
         canvas = np.nan_to_num(out).astype(np.uint8)
     else:
-        canvas = np.zeros((ch, cw, 3), np.uint8)
-        best = np.full((ch, cw), np.inf, np.float32)
+        # each frame weighs most at its middle and fades out along the
+        # pan, so neighbours cross-fade where they meet: a background
+        # that slides apart from what the frames line up on softens
+        # there, without a hard seam
+        total = np.zeros((ch, cw, 3), np.float32)
+        weight = np.zeros((ch, cw), np.float32)
         gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
-        # distance from the centre along the pan alone, so frames meet
-        # in straight cuts across it, not slanted ones
         if (max(xs) - min(xs)) / w >= (max(ys) - min(ys)) / h:
-            dist = np.abs(gx - w / 2) + 0 * gy
+            ramp = 1 - np.abs(gx - w / 2) / (w / 2) + 0 * gy
         else:
-            dist = np.abs(gy - h / 2) + 0 * gx
+            ramp = 1 - np.abs(gy - h / 2) / (h / 2) + 0 * gx
+        ramp = np.maximum(ramp, 1e-3) ** FADE_POWER
         for img, x, y in zip(images, xs, ys, strict=True):
-            region = best[y : y + h, x : x + w]
-            nearer = dist < region
-            region[nearer] = dist[nearer]
-            canvas[y : y + h, x : x + w][nearer] = img[nearer]
+            total[y : y + h, x : x + w] += img * ramp[..., None]
+            weight[y : y + h, x : x + w] += ramp
+        blended = total / np.maximum(weight, 1e-6)[..., None]
+        canvas = np.rint(blended).clip(0, 255).astype(np.uint8)
 
-    # cut off the corners no frame showed, in blocks of 8 pixels that
-    # are all covered
-    padded = np.zeros((-(-ch // 8) * 8, -(-cw // 8) * 8), bool)
-    padded[:ch, :cw] = covered
-    blocks = padded.reshape(padded.shape[0] // 8, 8, -1, 8).all(axis=(1, 3))
-    rx, ry, rw, rh = largest_rect(blocks)
-    return canvas[ry * 8 : (ry + rh) * 8, rx * 8 : (rx + rw) * 8]
+    return cut(canvas, covered)
 
 
 def disagreement(a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> float:
@@ -779,14 +805,12 @@ def plate(
             count[top:bottom], 1
         )
         canvas[top:bottom] = np.nan_to_num(median).astype(np.uint8)
+    # where fewer than three frames meet, the median is no median
     enough = count >= 3
-    padded = np.zeros((-(-ch // 8) * 8, -(-cw // 8) * 8), bool)
-    padded[:ch, :cw] = enough
-    blocks = padded.reshape(padded.shape[0] // 8, 8, -1, 8).all(axis=(1, 3))
-    rx, ry, rw, rh = largest_rect(blocks)
-    area = np.s_[ry * 8 : (ry + rh) * 8, rx * 8 : (rx + rw) * 8]
-    covered = float(np.mean(agree[area] < 0.5)) if rw and rh else 1.0
-    return canvas[area], covered
+    canvas[~enough] = 0
+    shown = enough & (agree < 0.5)
+    covered = float(shown.sum() / max(1, enough.sum()))
+    return cut(canvas, enough), covered
 
 
 @dataclass
@@ -968,10 +992,10 @@ def stitch(
             [pos[i][1] for i in keys],
             blend,
         )
-    if not reason and too_small(pano):
-        reason = "too little left once the corners are cut off"
-        if not force:
-            return Result(None, worst, reason, used)
+    if too_small(pano) and not force:
+        return Result(
+            None, worst, "too little left once the corners are cut off", used
+        )
     return Result(pano, worst, reason, used)
 
 
