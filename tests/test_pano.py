@@ -272,3 +272,20 @@ def test_compose_keeps_a_diagonal_pan_whole() -> None:
     assert out.shape == (180, 220, 3)
     assert not out[0, -1].any() and not out[-1, 0].any()
     assert np.array_equal(out[100:180, 120:220], world[100:180, 120:220])
+
+
+def test_pick_steps_finer_on_a_diagonal() -> None:
+    n = 41
+    straight = pano.Pan(
+        times=[i / 24 for i in range(n)],
+        xs=[i * 2.0 for i in range(n)],
+        ys=[0.0] * n,
+    )
+    diagonal = pano.Pan(
+        times=straight.times,
+        xs=straight.xs,
+        ys=[i * 1.6 for i in range(n)],
+    )
+    assert len(pano.pick(diagonal, CROP, 0.5)) > len(
+        pano.pick(straight, CROP, 0.5)
+    )

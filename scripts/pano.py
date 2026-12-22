@@ -95,6 +95,10 @@ KEEP_CORNERS = 0.8
 # how sharply frames laid side by side fade into each other: higher
 # keeps each to its middle, with a shorter cross-fade
 FADE_POWER = 2.0
+# a pan that goes this far across for how far it goes along is diagonal,
+# and its frames are picked DIAGONAL_STEP as far apart
+DIAGONAL = 1 / 3
+DIAGONAL_STEP = 0.4
 # the longest break, in seconds, that a pan is joined across
 JOIN_GAP = 3.0
 # how much of what two frames used share may differ before the picture
@@ -489,9 +493,14 @@ def find_pans(
 
 
 def pick(pan: Pan, crop: Crop, overlap: float) -> list[int]:
-    """Frames of PAN about OVERLAP of a frame apart, first and last too."""
+    """Frames of PAN about OVERLAP of a frame apart, first and last too;
+    on a diagonal pan closer, so the edges of the frames step finer."""
     chosen = [0]
     gap = 1 - overlap
+    ex = (max(pan.xs) - min(pan.xs)) / crop.w
+    ey = (max(pan.ys) - min(pan.ys)) / crop.h
+    if min(ex, ey) >= DIAGONAL * max(ex, ey):
+        gap *= DIAGONAL_STEP
     for i in range(1, len(pan.times)):
         far_x = abs(pan.xs[i] - pan.xs[chosen[-1]]) / crop.w
         far_y = abs(pan.ys[i] - pan.ys[chosen[-1]]) / crop.h
