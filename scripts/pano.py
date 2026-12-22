@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import sleep
@@ -56,10 +56,6 @@ MIN_CONTRAST = 3.0
 MIN_SHARED = 0.3
 # a pan has to go at least this much of its path in one direction
 MIN_STRAIGHTNESS = 0.7
-# how much of a panorama, across or along, cutting it to what every
-# frame shows must keep; past that, as on a diagonal pan, the corners
-# stay in, black
-KEEP_CORNERS = 0.8
 # how sharply frames laid side by side fade into each other: higher
 # keeps each to its middle, with a shorter cross-fade
 FADE_POWER = 2.0
@@ -476,9 +472,7 @@ def pick(pan: Pan, crop: Crop, overlap: float) -> list[int]:
     """Frames of PAN about OVERLAP of a frame apart, first and last too;
     on a diagonal pan every frame, so its edges step as finely as the
     camera moved."""
-    ex = (max(pan.xs) - min(pan.xs)) / crop.w
-    ey = (max(pan.ys) - min(pan.ys)) / crop.h
-    if min(ex, ey) >= DIAGONAL * max(ex, ey):
+    if diagonal(pan.xs, pan.ys, crop.w, crop.h):
         # but no more than DIAGONAL_FRAMES, held in memory at full size
         stride = -(-len(pan.times) // DIAGONAL_FRAMES)
         every = list(range(0, len(pan.times), stride))
@@ -536,25 +530,30 @@ def largest_rect(mask: np.ndarray) -> tuple[int, int, int, int]:
     return best
 
 
-def cut(canvas: np.ndarray, covered: np.ndarray) -> np.ndarray:
+def diagonal(
+    xs: Sequence[float], ys: Sequence[float], w: float, h: float
+) -> bool:
+    """Whether frames of size (W, H) at (XS, YS) go at least DIAGONAL as
+    far across as along."""
+    ex = (max(xs) - min(xs)) / w
+    ey = (max(ys) - min(ys)) / h
+    return min(ex, ey) >= DIAGONAL * max(ex, ey)
+
+
+def cut(canvas: np.ndarray, covered: np.ndarray, corners: bool) -> np.ndarray:
     """CANVAS cut to the largest rectangle COVERED all over, in blocks of
-    8 pixels, unless that keeps less than KEEP_CORNERS of what COVERED
-    spans either way, as on a diagonal pan: then all it spans, the
+    8 pixels; with CORNERS, as on a diagonal pan, to all it spans, the
     corners left black."""
     rows, cols = np.nonzero(covered)
     if not len(rows):
         return canvas[:0, :0]
-    top, bottom = int(rows.min()), int(rows.max()) + 1
-    left, right = int(cols.min()), int(cols.max()) + 1
+    if corners:
+        return canvas[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
     ch, cw = covered.shape
     padded = np.zeros((-(-ch // 8) * 8, -(-cw // 8) * 8), bool)
     padded[:ch, :cw] = covered
     blocks = padded.reshape(padded.shape[0] // 8, 8, -1, 8).all(axis=(1, 3))
     rx, ry, rw, rh = largest_rect(blocks)
-    if rw * 8 < KEEP_CORNERS * (right - left) or rh * 8 < KEEP_CORNERS * (
-        bottom - top
-    ):
-        return canvas[top:bottom, left:right]
     return canvas[ry * 8 : (ry + rh) * 8, rx * 8 : (rx + rw) * 8]
 
 
@@ -599,7 +598,7 @@ def compose(
         blended = total / np.maximum(weight, 1e-6)[..., None]
         canvas = np.rint(blended).clip(0, 255).astype(np.uint8)
 
-    return cut(canvas, covered)
+    return cut(canvas, covered, diagonal(xs, ys, w, h))
 
 
 Piece = tuple[np.ndarray, tuple[int, int], np.ndarray]
@@ -930,7 +929,7 @@ def plate(
     canvas[~enough] = 0
     shown = enough & (agree < 0.5)
     covered = float(shown.sum() / max(1, enough.sum()))
-    return cut(canvas, enough), covered
+    return cut(canvas, enough, diagonal(xs, ys, w, h)), covered
 
 
 @dataclass
