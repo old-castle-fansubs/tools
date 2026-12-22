@@ -14,7 +14,7 @@
 Scans VIDEO small and grey for runs of frames that keep moving one way
 (cuts, zooms, fades and dissolves end a run), then stitches each pan
 from a few full-size frames at the offsets found: seams cut around what
-moves, blended band by band. Diagonal pans use every frame and keep
+moves, each pixel from one frame. Diagonal pans use every frame and keep
 their black corners. Where layers slide apart (parallax), the median of
 many frames gives a clean background plate instead. Blurred or busy
 pans are skipped unless --force.
@@ -66,14 +66,14 @@ DIAGONAL_FRAMES = 120
 # a diagonal pan keeps its black corners only where cutting them off
 # would keep less than this much of it, across or along
 KEEP_CORNERS = 0.8
-# the scale seams between frames are found at, and how many bands of
-# detail they are blended across in
+# the scale seams between frames are found at
 SEAM_SCALE = 0.25
-BANDS = 5
-BLEND_GAIN = 8
+# how many pixels, roughly, frames fade over across a seam: too few to
+# show a moving cel through another
+FEATHER = 1.5
 # masks found at SEAM_SCALE grow this much each way at full size, so
 # rounding leaves no gap between neighbours; where they overlap, the
-# blender evens them out
+# first wins
 GROW = np.ones((2 * round(1 / SEAM_SCALE) + 1,) * 2, np.uint8)
 # past this many frames, the cut runs between this many of them, and the
 # rest only fill the edges those leave
@@ -619,9 +619,9 @@ def seamed(
     ys: list[int],
     size: tuple[int, int],
 ) -> np.ndarray:
-    """IMAGES at (XS, YS) on a canvas of SIZE (w, h), blended band by
-    band across the seams between them: a graph cut around what moves,
-    or, past DENSE frames, which barely differ, the nearest middle."""
+    """IMAGES at (XS, YS) on a canvas of SIZE (w, h), each pixel from one
+    of them, with seams between them where a graph cut finds they agree,
+    around what moves."""
     if len(images) > DENSE:
         # the cut, which goes around what moves, runs between DENSE of
         # them; the rest only fill the edges those leave, each pixel
@@ -644,16 +644,23 @@ def seamed(
                 pieces.append((img, (x, y), mask))
     else:
         pieces = cut_pieces(images, xs, ys)
-    blender = cv2.detail.MultiBandBlender(0, BANDS)
-    blender.prepare((0, 0, *size))
-    # the blender rounds toward zero in 16 bits at every band: fed eight
-    # times over, its rounding costs an eighth of a level, not one
-    for img, corner, mask in pieces:
-        blender.feed(img.astype(np.int16) * BLEND_GAIN, mask, corner)
-    out, _ = blender.blend(
-        np.empty((0, 0), np.int16), np.empty((0, 0), np.uint8)
-    )
-    return np.clip(np.rint(out / BLEND_GAIN), 0, 255).astype(np.uint8)
+    # each pixel from one frame, the first whose mask holds it, so that
+    # nothing that moved between frames shows through another; only
+    # across the seam itself, FEATHER pixels wide, do they fade
+    total = np.zeros((size[1], size[0], 3), np.float32)
+    weight = np.zeros((size[1], size[0]), np.float32)
+    filled = np.zeros((size[1], size[0]), bool)
+    for img, (x, y), mask in pieces:
+        h, w = mask.shape
+        take = (mask > 0) & ~filled[y : y + h, x : x + w]
+        filled[y : y + h, x : x + w] |= take
+        soft = cv2.GaussianBlur(take.astype(np.float32), (0, 0), FEATHER)
+        # no further than the frame shows, nor past its own mask's grow
+        soft *= mask > 0
+        total[y : y + h, x : x + w] += img * soft[..., None]
+        weight[y : y + h, x : x + w] += soft
+    canvas = total / np.maximum(weight, 1e-6)[..., None]
+    return np.rint(canvas).clip(0, 255).astype(np.uint8)
 
 
 def cut_pieces(
@@ -694,7 +701,7 @@ def nearest_pieces(
     size: tuple[int, int],
 ) -> list[Piece]:
     """Each of IMAGES where its middle is the nearest, found at
-    SEAM_SCALE, cut down to that with room for the blender's bands."""
+    SEAM_SCALE, cut down to that."""
     h, w = images[0].shape[:2]
     sw, sh = math.ceil(size[0] * SEAM_SCALE), math.ceil(size[1] * SEAM_SCALE)
     gy, gx = np.mgrid[0:sh, 0:sw].astype(np.float32)
@@ -713,16 +720,15 @@ def nearest_pieces(
         best[y0:y1, x0:x1][nearer] = dist[nearer]
         owner[y0:y1, x0:x1][nearer] = i
     owner = cv2.resize(owner, size, interpolation=cv2.INTER_NEAREST)
-    margin = 2**BANDS
     pieces = []
     for i, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
         mine = (owner[y : y + h, x : x + w] == i).astype(np.uint8) * 255
-        rows, cols = np.nonzero(mine)
-        if not len(rows):
+        if not mine.any():
             continue
         mine = cv2.dilate(mine, GROW)
-        top, bottom = max(0, rows.min() - margin), rows.max() + 1 + margin
-        left, right = max(0, cols.min() - margin), cols.max() + 1 + margin
+        rows, cols = np.nonzero(mine)
+        top, bottom = rows.min(), rows.max() + 1
+        left, right = cols.min(), cols.max() + 1
         pieces.append(
             (
                 img[top:bottom, left:right],
