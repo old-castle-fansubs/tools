@@ -202,3 +202,60 @@ def test_nan_median_matches_numpy() -> None:
     np.testing.assert_allclose(
         pano.nan_median(stack, count), expected, equal_nan=True
     )
+
+
+def run_of(start: float, img_first, img_last, xs) -> object:
+    return pano.Pan(
+        times=[start + i / 24 for i in range(len(xs))],
+        xs=list(xs),
+        ys=[0.0] * len(xs),
+        first=img_first,
+        last=img_last,
+    )
+
+
+def test_join_carries_a_pan_on_across_a_cutaway() -> None:
+    world = texture(80, 300, grain=2).astype(np.float32)
+    before = run_of(0, world[:, 0:100], world[:, 40:140], [0, 20, 40])
+    # a cutaway of a second, then the picture carries on 12 further
+    after = run_of(1.2, world[:, 52:152], world[:, 92:192], [0, 20, 40])
+    (joined,) = pano.join(iter([before, after]))
+    assert joined.xs == pytest.approx([0, 20, 40, 52, 72, 92], abs=0.5)
+    assert len(joined.times) == 6
+
+
+def test_join_leaves_another_shot_alone() -> None:
+    world = texture(80, 300, grain=2).astype(np.float32)
+    other = texture(80, 100, seed=9, grain=2).astype(np.float32)
+    before = run_of(0, world[:, 0:100], world[:, 40:140], [0, 20, 40])
+    after = run_of(1.2, other, other, [0, 20, 40])
+    assert len(list(pano.join(iter([before, after])))) == 2
+
+
+def test_join_leaves_a_long_break_alone() -> None:
+    world = texture(80, 300, grain=2).astype(np.float32)
+    before = run_of(0, world[:, 0:100], world[:, 40:140], [0, 20, 40])
+    after = run_of(9, world[:, 52:152], world[:, 92:192], [0, 20, 40])
+    assert len(list(pano.join(iter([before, after])))) == 2
+
+
+def test_halves_too_short_alone_make_a_pan_joined() -> None:
+    world = texture(80, 400, grain=2).astype(np.float32)
+
+    def frame(x: int) -> np.ndarray:
+        return world[:, x : x + 100].copy()
+
+    cut = texture(80, 100, seed=5, grain=2).astype(np.float32)
+    steps = [pano.Step(0, 0, 0, False, frame(0))]
+    for t in range(1, 3):
+        steps.append(pano.Step(t / 24, -8, 0, True, frame(8 * t)))
+    # one flash frame of something else, then the pan goes on
+    steps.append(pano.Step(3 / 24, 0, 0, False, cut))
+    steps.append(pano.Step(4 / 24, 0, 0, False, frame(24)))
+    for t in range(5, 7):
+        steps.append(pano.Step(t / 24, -8, 0, True, frame(24 + 8 * (t - 4))))
+    steps.append(pano.Step(7 / 24, 0, 0, False, cut))
+    # each half goes 16, the whole 40: only joined is it past 0.25
+    assert not list(pano.find_pans(iter(steps[:4]), CROP, 0.25))
+    (found,) = pano.find_pans(iter(steps), CROP, 0.25)
+    assert max(found.xs) - min(found.xs) == pytest.approx(40, abs=0.5)

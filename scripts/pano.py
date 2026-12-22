@@ -88,6 +88,8 @@ MIN_CONTRAST = 3.0
 MIN_SHARED = 0.3
 # a pan has to go at least this much of its path in one direction
 MIN_STRAIGHTNESS = 0.7
+# the longest break, in seconds, that a pan is joined across
+JOIN_GAP = 3.0
 # how much of what two frames used share may differ before the picture
 # counts as changing: a dissolve, or animation too busy to stitch
 MAX_DIFFERENT = 0.35
@@ -150,6 +152,8 @@ class Step:
     dx: float
     dy: float
     ok: bool
+    # the frame, small and grey, as the scan compared it
+    img: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
     def still(self) -> bool:
@@ -162,6 +166,9 @@ class Pan:
     # position of each frame's picture, in scan pixels
     xs: list[float] = field(default_factory=list)
     ys: list[float] = field(default_factory=list)
+    # its first and last frames, small and grey, to join it to the next
+    first: np.ndarray | None = field(default=None, repr=False, compare=False)
+    last: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
     def start(self) -> float:
@@ -367,16 +374,16 @@ def scan(
     for time, img in frames(path, start, end, "gray", w, h):
         cur = crop.apply(img).astype(np.float32)
         if prev is None:
-            yield Step(time, 0, 0, False)
+            yield Step(time, 0, 0, False, cur)
         else:
             dx, dy, ok = measure(prev, cur, window)
-            yield Step(time, dx, dy, ok)
+            yield Step(time, dx, dy, ok, cur)
         prev = cur
 
 
-def find_pans(
-    steps: Iterator[Step], crop: Crop, min_extent: float
-) -> Iterator[Pan]:
+def runs(steps: Iterator[Step]) -> Iterator[Pan]:
+    """Runs of frames that keep moving, however short or far."""
+
     def close(pan: Pan) -> Pan | None:
         # drop the still frames the run ended on
         while len(pan.times) > 2 and (
@@ -385,26 +392,12 @@ def find_pans(
         ):
             for lst in (pan.times, pan.xs, pan.ys):
                 lst.pop()
-        if len(pan.times) < 2:
-            return None
-        ex = (max(pan.xs) - min(pan.xs)) / crop.w
-        ey = (max(pan.ys) - min(pan.ys)) / crop.h
-        if max(ex, ey) < min_extent:
-            return None
-        path = sum(
-            np.hypot(x1 - x0, y1 - y0)
-            for x0, x1, y0, y1 in zip(
-                pan.xs, pan.xs[1:], pan.ys, pan.ys[1:], strict=False
-            )
-        )
-        net = np.hypot(pan.xs[-1] - pan.xs[0], pan.ys[-1] - pan.ys[0])
-        if net < MIN_STRAIGHTNESS * path:
-            return None
-        return pan
+        return pan if len(pan.times) >= 2 else None
 
     pan: Pan | None = None
     hold = 0
     last_time = 0.0
+    last_img: np.ndarray | None = None
     for step in steps:
         moving = step.ok and not step.still
         if pan is not None:
@@ -414,17 +407,78 @@ def find_pans(
                 pan.times.append(step.time)
                 pan.xs.append(pan.xs[-1] - step.dx)
                 pan.ys.append(pan.ys[-1] - step.dy)
-                last_time = step.time
+                pan.last = step.img
+                last_time, last_img = step.time, step.img
                 continue
             if found := close(pan):
                 yield found
             pan = None
         if moving:
-            pan = Pan([last_time, step.time], [0.0, -step.dx], [0.0, -step.dy])
+            pan = Pan(
+                [last_time, step.time],
+                [0.0, -step.dx],
+                [0.0, -step.dy],
+                first=last_img,
+                last=step.img,
+            )
             hold = 0
-        last_time = step.time
+        last_time, last_img = step.time, step.img
     if pan is not None and (found := close(pan)):
         yield found
+
+
+def join(found: Iterator[Pan]) -> Iterator[Pan]:
+    """Runs put back together where something cut into a pan: a flash,
+    a cutaway, a hold too long; the picture after the break carries on
+    from where it was before, within JOIN_GAP seconds."""
+    pending: Pan | None = None
+    window: np.ndarray | None = None
+    for pan in found:
+        if (
+            pending is not None
+            and pending.last is not None
+            and pan.first is not None
+            and pan.start - pending.end <= JOIN_GAP
+        ):
+            if window is None:
+                h, w = pan.first.shape
+                window = cv2.createHanningWindow((w, h), cv2.CV_32F)
+            dx, dy, ok = measure(pending.last, pan.first, window)
+            if ok:
+                # the run's first frame, placed after the last before
+                ox, oy = pending.xs[-1] - dx, pending.ys[-1] - dy
+                pending.times += pan.times
+                pending.xs += [ox + x for x in pan.xs]
+                pending.ys += [oy + y for y in pan.ys]
+                pending.last = pan.last
+                continue
+        if pending is not None:
+            yield pending
+        pending = pan
+    if pending is not None:
+        yield pending
+
+
+def find_pans(
+    steps: Iterator[Step], crop: Crop, min_extent: float
+) -> Iterator[Pan]:
+    """Runs, joined where something cut into them, that go far enough
+    (MIN_EXTENT of the frame) and mostly one way."""
+    for pan in join(runs(steps)):
+        ex = (max(pan.xs) - min(pan.xs)) / crop.w
+        ey = (max(pan.ys) - min(pan.ys)) / crop.h
+        if max(ex, ey) < min_extent:
+            continue
+        path = sum(
+            np.hypot(x1 - x0, y1 - y0)
+            for x0, x1, y0, y1 in zip(
+                pan.xs, pan.xs[1:], pan.ys, pan.ys[1:], strict=False
+            )
+        )
+        net = np.hypot(pan.xs[-1] - pan.xs[0], pan.ys[-1] - pan.ys[0])
+        if net < MIN_STRAIGHTNESS * path:
+            continue
+        yield pan
 
 
 def pick(pan: Pan, crop: Crop, overlap: float) -> list[int]:
@@ -766,7 +820,11 @@ def stitch(
     times = {round(pan.times[i], 3): i for i in wanted}
     got: dict[int, np.ndarray] = {}
     greys: list[np.ndarray] = []
+    in_pan = {round(t, 3) for t in pan.times}
     for time, frame in decoded(video, pan.start, pan.end):
+        # what cut into a joined pan is no part of it
+        if round(time, 3) not in in_pan:
+            continue
         # every frame small and grey, as the scan saw it, straight from
         # the decoder; only those used in full and in colour
         small = frame.to_ndarray(format="gray", width=scan[0], height=scan[1])
