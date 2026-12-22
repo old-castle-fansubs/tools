@@ -274,7 +274,7 @@ def test_compose_keeps_a_diagonal_pan_whole() -> None:
     assert np.array_equal(out[100:180, 120:220], world[100:180, 120:220])
 
 
-def test_pick_steps_finer_on_a_diagonal() -> None:
+def test_pick_takes_every_frame_of_a_diagonal() -> None:
     n = 41
     straight = pano.Pan(
         times=[i / 24 for i in range(n)],
@@ -286,6 +286,32 @@ def test_pick_steps_finer_on_a_diagonal() -> None:
         xs=straight.xs,
         ys=[i * 1.6 for i in range(n)],
     )
-    assert len(pano.pick(diagonal, CROP, 0.5)) > len(
-        pano.pick(straight, CROP, 0.5)
+    assert len(pano.pick(straight, CROP, 0.5)) < n
+    assert pano.pick(diagonal, CROP, 0.5) == list(range(n))
+
+
+def test_seams_put_a_pan_back_together() -> None:
+    world = np.dstack([texture(80, 260, grain=2)] * 3).astype(np.uint8)
+    xs = [0, 60, 120, 160]
+    images = [world[:, x : x + 100] for x in xs]
+    out = pano.compose(images, xs, [0] * len(xs), "seams")
+    # cut to blocks of 8
+    assert out.shape == (80, 256, 3)
+    assert np.mean(np.abs(out.astype(int) - world[:, :256])) < 1
+
+
+def test_seams_leave_no_gaps_between_many_frames() -> None:
+    world = np.dstack([texture(300, 300, grain=2)] * 3).astype(np.uint8)
+    spots = [(i * 6, i * 5) for i in range(30)]
+    images = [world[y : y + 80, x : x + 100] for x, y in spots]
+    out = pano.compose(
+        images, [x for x, _ in spots], [y for _, y in spots], "seams"
     )
+    h, w = out.shape[:2]
+    shown = np.zeros((h, w), bool)
+    for x, y in spots:
+        shown[y : y + 80, x : x + 100] = True
+    # wherever a frame showed the world, it is there, with no holes
+    diff = np.abs(out.astype(int) - world[:h, :w])[shown]
+    assert np.mean(diff) < 2
+    assert np.mean(diff.max(axis=-1) > 40) < 0.001

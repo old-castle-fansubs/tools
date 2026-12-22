@@ -11,54 +11,22 @@
 # ///
 """Find camera pans in a video and stitch each into a panorama.
 
-Reads every frame of VIDEO small and grey, works out how far the picture
-moved since the frame before, and takes a run of frames that keep moving
-the same way, far enough (--min-extent of the frame), as a pan. Cuts,
-zooms, fades and dissolves end a run; a few still frames inside one do
-not, as cels are often shot on twos. A fast pan of two or three frames
-counts as long as each step still overlaps the one before.
+Scans VIDEO small and grey for runs of frames that keep moving one way
+(cuts, zooms, fades and dissolves end a run), then stitches each pan
+from a few full-size frames at the offsets found: seams cut around what
+moves, blended band by band. Diagonal pans use every frame and keep
+their black corners. Where layers slide apart (parallax), the median of
+many frames gives a clean background plate instead. Blurred or busy
+pans are skipped unless --force.
 
-For each pan it decodes a few frames at full size, about --overlap of a
-frame apart (every frame of a fast pan), and hands them to stitch-pano
-(~/dotfiles/bin/img), which finds control points with hugin, rotates
-and shifts the frames to fit, warps them to meet and blends the seams
-with enblend. Where it finds nothing to hold on to, as on flat cels,
-the frames are laid side by side at the offsets found here instead,
-each part of the picture taken from the frame whose centre lies
-nearest; --blend nearest does that for every pan. With --blend median
-two dozen frames of the pan are stacked and each pixel takes the
-median: for a pan that follows a character across a background, which
-leaves only the background.
-
-A pan smeared by motion blur, or whose frames disagree on more than a
-third of what they share (a dissolve, or animation too busy to stitch),
-is skipped; --force writes those too.
-
-Where layers slide apart (cels held still or running along while the
-background pans past them, or the planes of a multiplane shot) no
-stitch can line up both, so the frames are lined up on the slowest
-layer that moves, the background, and each pixel takes the median of
-two dozen of them: cels that cross the background drop out, leaving a
-plate of it. Its line says how much of the plate the cels still smudge,
-where fewer than half the frames agree, as a nearer plane that moves
-the whole way or a cel too big to move off what it covers. Each pan's line says how much its
-frames disagree: a character who walks along with the camera shows up
-more than once in the panorama, at 10-30%.
-
-Frames come from the video stream alone, so subtitle tracks never show.
-Black bars are found and cut off first. Panoramas are written to -o
-(default: here) as shot-VIDEO-TIME-pano.jpg, TIME being where the pan
-starts, as in the screenshots/ folders; --frames writes the frames used
-there too, as shot-VIDEO-TIME.jpg. --list only prints the pans found.
+Writes shot-VIDEO-TIME-pano.jpg to -o, TIME being where the pan starts.
 
   pano source/04.mkv -o pano/
   pano source/04.mkv --start 0:05:00 --end 0:06:00 --list
-
-Takes about as long as a fifth of the video plays, and longer with
-hugin. Needs stitch-pano and hugin for the default --blend.
 """
 
 import argparse
+import math
 import re
 import shutil
 import subprocess
@@ -96,9 +64,17 @@ KEEP_CORNERS = 0.8
 # keeps each to its middle, with a shorter cross-fade
 FADE_POWER = 2.0
 # a pan that goes this far across for how far it goes along is diagonal,
-# and its frames are picked DIAGONAL_STEP as far apart
+# and every one of its frames is used
 DIAGONAL = 1 / 3
-DIAGONAL_STEP = 0.4
+DIAGONAL_FRAMES = 120
+# the scale seams between frames are found at, and how many bands of
+# detail they are blended across in
+SEAM_SCALE = 0.25
+BANDS = 5
+BLEND_GAIN = 8
+# past this many frames, they are taken to be close enough in time that
+# each pixel goes to the frame whose middle is nearest, with no cut
+DENSE = 12
 # the longest break, in seconds, that a pan is joined across
 JOIN_GAP = 3.0
 # how much of what two frames used share may differ before the picture
@@ -235,11 +211,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--blend",
-        choices=["hugin", "nearest", "median"],
-        default="hugin",
-        help="stitch-pano (default); or, without hugin, the nearest"
-        " frame's pixels, or the median of many, which leaves a"
-        " character who crosses the pan out",
+        choices=["seams", "hugin", "nearest", "median"],
+        default="seams",
+        help="seams cut around what moves (default); stitch-pano;"
+        " a plain cross-fade; or the median of many frames, which"
+        " leaves a character who crosses the pan out",
     )
     parser.add_argument(
         "--force",
@@ -494,13 +470,19 @@ def find_pans(
 
 def pick(pan: Pan, crop: Crop, overlap: float) -> list[int]:
     """Frames of PAN about OVERLAP of a frame apart, first and last too;
-    on a diagonal pan closer, so the edges of the frames step finer."""
-    chosen = [0]
-    gap = 1 - overlap
+    on a diagonal pan every frame, so its edges step as finely as the
+    camera moved."""
     ex = (max(pan.xs) - min(pan.xs)) / crop.w
     ey = (max(pan.ys) - min(pan.ys)) / crop.h
     if min(ex, ey) >= DIAGONAL * max(ex, ey):
-        gap *= DIAGONAL_STEP
+        # but no more than DIAGONAL_FRAMES, held in memory at full size
+        stride = -(-len(pan.times) // DIAGONAL_FRAMES)
+        every = list(range(0, len(pan.times), stride))
+        if every[-1] != len(pan.times) - 1:
+            every.append(len(pan.times) - 1)
+        return every
+    chosen = [0]
+    gap = 1 - overlap
     for i in range(1, len(pan.times)):
         far_x = abs(pan.xs[i] - pan.xs[chosen[-1]]) / crop.w
         far_y = abs(pan.ys[i] - pan.ys[chosen[-1]]) / crop.h
@@ -585,7 +567,9 @@ def compose(
     for x, y in zip(xs, ys, strict=True):
         covered[y : y + h, x : x + w] = True
 
-    if blend == "median":
+    if blend == "seams":
+        canvas = seamed(images, xs, ys, (cw, ch))
+    elif blend == "median":
         stack = np.full((len(images), ch, cw, 3), np.nan, np.float32)
         for i, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
             stack[i, y : y + h, x : x + w] = img
@@ -612,6 +596,114 @@ def compose(
         canvas = np.rint(blended).clip(0, 255).astype(np.uint8)
 
     return cut(canvas, covered)
+
+
+Piece = tuple[np.ndarray, tuple[int, int], np.ndarray]
+
+
+def seamed(
+    images: list[np.ndarray],
+    xs: list[int],
+    ys: list[int],
+    size: tuple[int, int],
+) -> np.ndarray:
+    """IMAGES at (XS, YS) on a canvas of SIZE (w, h), blended band by
+    band across the seams between them: a graph cut around what moves,
+    or, past DENSE frames, which barely differ, the nearest middle."""
+    if len(images) > DENSE:
+        pieces = nearest_pieces(images, xs, ys, size)
+    else:
+        pieces = cut_pieces(images, xs, ys)
+    blender = cv2.detail.MultiBandBlender(0, BANDS)
+    blender.prepare((0, 0, *size))
+    # the blender rounds toward zero in 16 bits at every band: fed eight
+    # times over, its rounding costs an eighth of a level, not one
+    for img, corner, mask in pieces:
+        blender.feed(img.astype(np.int16) * BLEND_GAIN, mask, corner)
+    out, _ = blender.blend(
+        np.empty((0, 0), np.int16), np.empty((0, 0), np.uint8)
+    )
+    return np.clip(np.rint(out / BLEND_GAIN), 0, 255).astype(np.uint8)
+
+
+def cut_pieces(
+    images: list[np.ndarray], xs: list[int], ys: list[int]
+) -> list[Piece]:
+    """Each of IMAGES whole, with where a graph cut, found at
+    SEAM_SCALE, keeps it."""
+    small = [
+        cv2.resize(img, (0, 0), fx=SEAM_SCALE, fy=SEAM_SCALE).astype(
+            np.float32
+        )
+        for img in images
+    ]
+    corners = [
+        (round(x * SEAM_SCALE), round(y * SEAM_SCALE))
+        for x, y in zip(xs, ys, strict=True)
+    ]
+    masks = [np.full(img.shape[:2], 255, np.uint8) for img in small]
+    finder = cv2.detail.GraphCutSeamFinder("COST_COLOR_GRAD")
+    masks = finder.find(
+        [cv2.UMat(img) for img in small],
+        corners,
+        [cv2.UMat(mask) for mask in masks],
+    )
+    pieces = []
+    for img, x, y, mask in zip(images, xs, ys, masks, strict=True):
+        mask = mask.get() if isinstance(mask, cv2.UMat) else mask
+        h, w = img.shape[:2]
+        full = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+        pieces.append((img, (x, y), full))
+    return pieces
+
+
+def nearest_pieces(
+    images: list[np.ndarray],
+    xs: list[int],
+    ys: list[int],
+    size: tuple[int, int],
+) -> list[Piece]:
+    """Each of IMAGES where its middle is the nearest, found at
+    SEAM_SCALE, cut down to that with room for the blender's bands."""
+    h, w = images[0].shape[:2]
+    sw, sh = math.ceil(size[0] * SEAM_SCALE), math.ceil(size[1] * SEAM_SCALE)
+    gy, gx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    best = np.full((sh, sw), np.inf, np.float32)
+    owner = np.full((sh, sw), -1, np.int32)
+    for i, (x, y) in enumerate(zip(xs, ys, strict=True)):
+        x0, y0 = int(x * SEAM_SCALE), int(y * SEAM_SCALE)
+        x1 = min(sw, math.ceil((x + w) * SEAM_SCALE))
+        y1 = min(sh, math.ceil((y + h) * SEAM_SCALE))
+        cx, cy = (x + w / 2) * SEAM_SCALE, (y + h / 2) * SEAM_SCALE
+        dist = np.maximum(
+            np.abs(gx[y0:y1, x0:x1] - cx) / (w * SEAM_SCALE),
+            np.abs(gy[y0:y1, x0:x1] - cy) / (h * SEAM_SCALE),
+        )
+        nearer = dist < best[y0:y1, x0:x1]
+        best[y0:y1, x0:x1][nearer] = dist[nearer]
+        owner[y0:y1, x0:x1][nearer] = i
+    owner = cv2.resize(owner, size, interpolation=cv2.INTER_NEAREST)
+    # a little more each way, so rounding leaves no gap between
+    # neighbours; where they overlap, the blender evens them out
+    grow = np.ones((2 * math.ceil(1 / SEAM_SCALE) + 1,) * 2, np.uint8)
+    margin = 2**BANDS
+    pieces = []
+    for i, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
+        mine = (owner[y : y + h, x : x + w] == i).astype(np.uint8) * 255
+        rows, cols = np.nonzero(mine)
+        if not len(rows):
+            continue
+        mine = cv2.dilate(mine, grow)
+        top, bottom = max(0, rows.min() - margin), rows.max() + 1 + margin
+        left, right = max(0, cols.min() - margin), cols.max() + 1 + margin
+        pieces.append(
+            (
+                img[top:bottom, left:right],
+                (x + int(left), y + int(top)),
+                mine[top:bottom, left:right],
+            )
+        )
+    return pieces
 
 
 def disagreement(a: np.ndarray, b: np.ndarray, dx: int, dy: int) -> float:
@@ -991,8 +1083,8 @@ def stitch(
                     " side by side",
                     used,
                 )
-            reason = f"{failure}; laid side by side instead"
-            blend = "nearest"
+            reason = f"{failure}; seamed here instead"
+            blend = "seams"
     if pano is None:
         keys = sorted(sampled & set(got)) if blend == "median" else chosen
         pano = compose(
