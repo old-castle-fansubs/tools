@@ -92,6 +92,8 @@ MIN_STRAIGHTNESS = 0.7
 # how much of what two frames used share may differ before the picture
 # counts as changing: a dissolve, or animation too busy to stitch
 MAX_DIFFERENT = 0.35
+# the same, for frames hugin finds nothing to join by
+MAX_DIFFERENT_UNHELD = 0.25
 # parallax: frames apart that layers are measured over, how far apart
 # two layers' speeds are (scan pixels a frame, or a share of the speed,
 # whichever is more), how strong the weaker
@@ -496,9 +498,12 @@ def compose(
         canvas = np.zeros((ch, cw, 3), np.uint8)
         best = np.full((ch, cw), np.inf, np.float32)
         gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
-        # normalised distance from the centre, so a frame's picture
-        # wins near its middle whichever way the pan goes
-        dist = ((gx - w / 2) / w) ** 2 + ((gy - h / 2) / h) ** 2
+        # distance from the centre along the pan alone, so frames meet
+        # in straight cuts across it, not slanted ones
+        if (max(xs) - min(xs)) / w >= (max(ys) - min(ys)) / h:
+            dist = np.abs(gx - w / 2) + 0 * gy
+        else:
+            dist = np.abs(gy - h / 2) + 0 * gx
         for img, x, y in zip(images, xs, ys, strict=True):
             region = best[y : y + h, x : x + w]
             nearer = dist < region
@@ -866,6 +871,16 @@ def stitch(
         if pano is not None and got_len < HUGIN_SHARE * want_len:
             pano, failure = None, f"{STITCH_PANO} left frames out"
         if pano is None:
+            if worst > MAX_DIFFERENT_UNHELD and not force:
+                # nothing for hugin to hold on to, and too much moving
+                # to lay the frames side by side without seams showing
+                return Result(
+                    None,
+                    worst,
+                    f"{failure}, and the frames differ too much to lay"
+                    " side by side",
+                    used,
+                )
             reason = f"{failure}; laid side by side instead"
             blend = "nearest"
     if pano is None:
