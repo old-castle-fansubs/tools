@@ -64,7 +64,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -251,15 +250,11 @@ def open_video(
     return container, stream
 
 
-def frames(
-    path: Path,
-    start: float | None,
-    end: float | None,
-    fmt: str,
-    width: int | None = None,
-    height: int | None = None,
-) -> Iterator[tuple[float, np.ndarray]]:
-    """Yield (time, picture) for every frame from START to END."""
+def decoded(
+    path: Path, start: float | None, end: float | None
+) -> Iterator[tuple[float, av.VideoFrame]]:
+    """Yield (time, frame) for every frame from START to END, still
+    undecoded to pixels, so each can be converted only as needed."""
     container, stream = open_video(path)
     with container:
         if start:
@@ -273,10 +268,23 @@ def frames(
                 continue
             if end is not None and time > end + 1e-3:
                 break
-            yield (
-                time,
-                frame.to_ndarray(format=fmt, width=width, height=height),
-            )
+            yield time, frame
+
+
+def frames(
+    path: Path,
+    start: float | None,
+    end: float | None,
+    fmt: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield (time, picture) for every frame from START to END."""
+    for time, frame in decoded(path, start, end):
+        yield (
+            time,
+            frame.to_ndarray(format=fmt, width=width, height=height),
+        )
 
 
 def detect_crop(path: Path, size: tuple[int, int]) -> Crop:
@@ -489,10 +497,8 @@ def compose(
         stack = np.full((len(images), ch, cw, 3), np.nan, np.float32)
         for i, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
             stack[i, y : y + h, x : x + w] = img
-        with warnings.catch_warnings():
-            # the corners no frame showed, cut off below
-            warnings.simplefilter("ignore", RuntimeWarning)
-            out = np.nanmedian(stack, axis=0)
+        out = nan_median(stack, (~np.isnan(stack[..., 0])).sum(axis=0))
+        # the corners no frame showed are cut off below
         canvas = np.nan_to_num(out).astype(np.uint8)
     else:
         canvas = np.zeros((ch, cw, 3), np.uint8)
@@ -545,12 +551,15 @@ def peaks(
 ) -> list[tuple[int, int, float]]:
     """The strongest shifts from A to B, as (dx, dy, strength): one for
     each layer that moves its own way, as cv2.phaseCorrelate finds one."""
-    fa = np.fft.fft2(a * window)
-    fb = np.fft.fft2(b * window)
-    cross = fb * np.conj(fa)
-    cross /= np.abs(cross) + 1e-9
-    surface = np.fft.fftshift(np.real(np.fft.ifft2(cross))).astype(np.float32)
-    surface = cv2.GaussianBlur(surface, (3, 3), 0)
+    # OpenCV's float32 transforms: several times numpy's complex128 ones
+    win = window.astype(np.float32)
+    fa = cv2.dft(a.astype(np.float32) * win, flags=cv2.DFT_COMPLEX_OUTPUT)
+    fb = cv2.dft(b.astype(np.float32) * win, flags=cv2.DFT_COMPLEX_OUTPUT)
+    cross = cv2.mulSpectrums(fb, fa, 0, conjB=True)
+    magnitude = cv2.magnitude(cross[..., 0], cross[..., 1]) + 1e-9
+    cross = cross / magnitude[..., None]
+    surface = cv2.idft(cross, flags=cv2.DFT_REAL_OUTPUT | cv2.DFT_SCALE)
+    surface = cv2.GaussianBlur(np.fft.fftshift(surface), (3, 3), 0)
     cy, cx = surface.shape[0] // 2, surface.shape[1] // 2
     found = []
     for _ in range(count):
@@ -671,6 +680,20 @@ def refine_near(
     return dx - rx, dy - ry
 
 
+def nan_median(stack: np.ndarray, count: np.ndarray) -> np.ndarray:
+    """The median along the first axis of STACK, NaN left out, COUNT
+    being how many are not NaN at each place: np.nanmedian's answer, but
+    by sorting, which puts the NaN last, many times faster."""
+    ordered = np.sort(stack, axis=0)
+    low = np.clip((count - 1) // 2, 0, None)[None, ..., None]
+    high = np.clip(count // 2, 0, None)[None, ..., None]
+    a = np.take_along_axis(ordered, low, axis=0)[0]
+    b = np.take_along_axis(ordered, high, axis=0)[0]
+    median = (a + b) / 2
+    median[count == 0] = np.nan
+    return median
+
+
 def plate(
     images: list[np.ndarray], xs: list[int], ys: list[int]
 ) -> tuple[np.ndarray, float]:
@@ -694,10 +717,8 @@ def plate(
             lo, hi = max(top, y), min(bottom, y + h)
             if lo < hi:
                 stack[k, lo - top : hi - top, x : x + w] = img[lo - y : hi - y]
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            median = np.nanmedian(stack, axis=0)
         shown = ~np.isnan(stack[..., 0])
+        median = nan_median(stack, shown.sum(axis=0))
         close = np.abs(stack - median).max(axis=3) <= PLATE_AGREE
         count[top:bottom] = shown.sum(axis=0)
         agree[top:bottom] = (close & shown).sum(axis=0) / np.maximum(
@@ -730,6 +751,7 @@ def stitch(
     chosen: list[int],
     crop: Crop,
     scale: tuple[float, float],
+    scan: tuple[int, int],
     blend: str,
     min_extent: float,
     force: bool,
@@ -744,16 +766,13 @@ def stitch(
     times = {round(pan.times[i], 3): i for i in wanted}
     got: dict[int, np.ndarray] = {}
     greys: list[np.ndarray] = []
-    for time, img in frames(video, pan.start, pan.end, "rgb24"):
-        picture = full.apply(img)
-        small = cv2.resize(
-            picture, (crop.w, crop.h), interpolation=cv2.INTER_AREA
-        )
-        greys.append(
-            cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float64)
-        )
+    for time, frame in decoded(video, pan.start, pan.end):
+        # every frame small and grey, as the scan saw it, straight from
+        # the decoder; only those used in full and in colour
+        small = frame.to_ndarray(format="gray", width=scan[0], height=scan[1])
+        greys.append(crop.apply(small).astype(np.float64))
         if (i := times.get(round(time, 3))) is not None:
-            got[i] = picture.copy()
+            got[i] = full.apply(frame.to_ndarray(format="rgb24")).copy()
     order = sorted(got)
     pos: dict[int, tuple[int, int]] = {
         order[0]: (
@@ -992,6 +1011,7 @@ def main() -> None:
             chosen,
             crop,
             scale,
+            (sw, sh),
             args.blend,
             args.min_extent,
             args.force,

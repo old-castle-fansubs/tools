@@ -189,3 +189,16 @@ def test_write_jpeg_tries_again_when_turned_away(
     pano.write_jpeg(out, np.zeros((8, 8, 3), np.uint8))
     assert out.exists() and len(calls) == 2
     assert not list(tmp_path.glob(".*.part"))
+
+
+def test_nan_median_matches_numpy() -> None:
+    rng = np.random.default_rng(3)
+    stack = rng.random((7, 5, 6, 3)).astype(np.float32)
+    stack[rng.random((7, 5, 6)) < 0.4] = np.nan
+    stack[:, 0, 0] = np.nan
+    count = (~np.isnan(stack[..., 0])).sum(axis=0)
+    with np.errstate(all="ignore"), pytest.warns(RuntimeWarning):
+        expected = np.nanmedian(stack, axis=0)
+    np.testing.assert_allclose(
+        pano.nan_median(stack, count), expected, equal_nan=True
+    )
