@@ -233,11 +233,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--blend",
-        choices=["seams", "hugin", "nearest", "median"],
-        default="seams",
-        help="seams cut around what moves (default); stitch-pano;"
-        " a plain cross-fade; or the median of many frames, which"
-        " leaves a character who crosses the pan out",
+        choices=["auto", "seams", "hugin", "plate", "nearest", "median"],
+        default="auto",
+        help="auto picks for each pan (default): a background plate where"
+        " layers slide apart, hugin where nothing moves, else seams cut"
+        " around what moves. Or one alone: seams; stitch-pano; plate; a"
+        " plain cross-fade; or the median of many frames",
+    )
+    parser.add_argument(
+        "--suffix",
+        default="",
+        help="added to each panorama's name, after -pano, to keep the"
+        " results of several --blend side by side",
     )
     parser.add_argument(
         "--force",
@@ -1065,6 +1072,7 @@ def stitch(
         return max(img.shape[1] / w, img.shape[0] / h) < 1 + min_extent
 
     reason = ""
+    note = ""
     # how far, as a share of the frame, the pan goes in a frame
     speed = max(
         (max(pan.xs) - min(pan.xs)) / crop.w,
@@ -1073,6 +1081,14 @@ def stitch(
     layers = parallax(greys, speed)
     if sum(blurred(img, horizontal) for _, img in used) * 2 > len(used):
         reason = "smeared by motion blur"
+    elif blend == "plate" and not layers:
+        return Result(None, worst, "no layers slide apart", used)
+    elif layers and blend in ("seams", "hugin"):
+        # stitched all the same, to be judged by eye
+        speeds = " and ".join(
+            f"{np.hypot(vx, vy) * scale[0]:.0f}" for vx, vy in layers
+        )
+        note = f"layers move apart ({speeds} px a frame)"
     elif layers:
         speeds = " and ".join(
             f"{np.hypot(vx, vy) * scale[0]:.0f}" for vx, vy in layers
@@ -1128,7 +1144,7 @@ def stitch(
             )
     elif worst > MAX_DIFFERENT:
         reason = "the picture changes: a dissolve, or busy animation"
-    elif worst > MAX_DIFFERENT_UNHELD and blend == "seams":
+    elif worst > MAX_DIFFERENT_UNHELD and blend in ("auto", "seams"):
         # too much moves for any seam to go around it all
         reason = "the frames differ too much to stitch without ghosts"
     if reason and not force:
@@ -1136,17 +1152,19 @@ def stitch(
 
     images = [got[i] for i in chosen]
     spots = [pos[i] for i in chosen]
-    if blend in ("seams", "hugin") and not force:
+    if blend in ("auto", "seams", "hugin") and not force:
         if (grown := zoom(images)) > MAX_ZOOM:
             return Result(None, worst, f"the camera zooms ({grown:.0%})", used)
 
     pano: np.ndarray | None = None
-    if blend == "seams" and worst <= HUGIN_BELOW:
+    if blend == "auto" and worst <= HUGIN_BELOW:
         pano, failure = hugin_whole(images, spots, (w, h))
         if pano is None:
             reason = f"{failure}; seamed instead"
     elif blend == "hugin":
         pano, failure = hugin_whole(images, spots, (w, h))
+        if pano is None and not force:
+            return Result(None, worst, failure, used, note=note)
         if pano is None:
             if worst > MAX_DIFFERENT_UNHELD and not force:
                 # nothing for hugin to hold on to, and too much moving
@@ -1166,9 +1184,13 @@ def stitch(
             [got[i] for i in keys],
             [pos[i][0] for i in keys],
             [pos[i][1] for i in keys],
-            blend,
+            "seams" if blend == "auto" else blend,
         )
         if blend == "seams" and mismatch > SEAM_MISMATCH:
+            note = ", ".join(
+                filter(None, [note, f"seams meet badly ({mismatch:.0%})"])
+            )
+        if blend == "auto" and mismatch > SEAM_MISMATCH:
             # layers that slide apart meet badly at any seam: hugin may
             # warp them together
             warped, failure = hugin_whole(images, spots, (w, h))
@@ -1190,7 +1212,7 @@ def stitch(
         return Result(
             None, worst, "too little left once the corners are cut off", used
         )
-    return Result(pano, worst, reason, used)
+    return Result(pano, worst, reason, used, note=note)
 
 
 def zoom(images: list[np.ndarray]) -> float:
@@ -1353,7 +1375,8 @@ def main() -> None:
             continue
         folder = args.output / "smudged" if result.smudged else args.output
         folder.mkdir(exist_ok=True)
-        out = folder / f"shot-{name}-{format_time(pan.start)}-pano.jpg"
+        stem = f"shot-{name}-{format_time(pan.start)}-pano{args.suffix}"
+        out = folder / f"{stem}.jpg"
         write_jpeg(out, result.pano)
         written += 1
         note = f", though {result.reason}" if result.reason else ""
