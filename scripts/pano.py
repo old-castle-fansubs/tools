@@ -63,6 +63,9 @@ FADE_POWER = 2.0
 # and every one of its frames is used
 DIAGONAL = 1 / 3
 DIAGONAL_FRAMES = 120
+# a diagonal pan keeps its black corners only where cutting them off
+# would keep less than this much of it, across or along
+KEEP_CORNERS = 0.8
 # the scale seams between frames are found at, and how many bands of
 # detail they are blended across in
 SEAM_SCALE = 0.25
@@ -543,17 +546,23 @@ def diagonal(
 def cut(canvas: np.ndarray, covered: np.ndarray, corners: bool) -> np.ndarray:
     """CANVAS cut to the largest rectangle COVERED all over, in blocks of
     8 pixels; with CORNERS, as on a diagonal pan, to all it spans, the
-    corners left black."""
+    corners left black, if the rectangle would lose more than
+    1 - KEEP_CORNERS of it either way."""
     rows, cols = np.nonzero(covered)
     if not len(rows):
         return canvas[:0, :0]
-    if corners:
-        return canvas[rows.min() : rows.max() + 1, cols.min() : cols.max() + 1]
+    top, bottom = int(rows.min()), int(rows.max()) + 1
+    left, right = int(cols.min()), int(cols.max()) + 1
     ch, cw = covered.shape
     padded = np.zeros((-(-ch // 8) * 8, -(-cw // 8) * 8), bool)
     padded[:ch, :cw] = covered
     blocks = padded.reshape(padded.shape[0] // 8, 8, -1, 8).all(axis=(1, 3))
     rx, ry, rw, rh = largest_rect(blocks)
+    if corners and (
+        rw * 8 < KEEP_CORNERS * (right - left)
+        or rh * 8 < KEEP_CORNERS * (bottom - top)
+    ):
+        return canvas[top:bottom, left:right]
     return canvas[ry * 8 : (ry + rh) * 8, rx * 8 : (rx + rw) * 8]
 
 
@@ -1064,6 +1073,9 @@ def stitch(
             )
     elif worst > MAX_DIFFERENT:
         reason = "the picture changes: a dissolve, or busy animation"
+    elif worst > MAX_DIFFERENT_UNHELD and blend == "seams":
+        # too much moves for any seam to go around it all
+        reason = "the frames differ too much to stitch without ghosts"
     if reason and not force:
         return Result(None, worst, reason, used)
 
