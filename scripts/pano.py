@@ -72,8 +72,12 @@ DIAGONAL_FRAMES = 120
 SEAM_SCALE = 0.25
 BANDS = 5
 BLEND_GAIN = 8
-# past this many frames, they are taken to be close enough in time that
-# each pixel goes to the frame whose middle is nearest, with no cut
+# masks found at SEAM_SCALE grow this much each way at full size, so
+# rounding leaves no gap between neighbours; where they overlap, the
+# blender evens them out
+GROW = np.ones((2 * round(1 / SEAM_SCALE) + 1,) * 2, np.uint8)
+# past this many frames, the cut runs between this many of them, and the
+# rest only fill the edges those leave
 DENSE = 12
 # the longest break, in seconds, that a pan is joined across
 JOIN_GAP = 3.0
@@ -611,7 +615,25 @@ def seamed(
     band across the seams between them: a graph cut around what moves,
     or, past DENSE frames, which barely differ, the nearest middle."""
     if len(images) > DENSE:
-        pieces = nearest_pieces(images, xs, ys, size)
+        # the cut, which goes around what moves, runs between DENSE of
+        # them; the rest only fill the edges those leave, each pixel
+        # from the frame whose middle is nearest
+        stride = math.ceil(len(images) / DENSE)
+        some = sorted({*range(0, len(images), stride), len(images) - 1})
+        pieces = cut_pieces(
+            [images[i] for i in some],
+            [xs[i] for i in some],
+            [ys[i] for i in some],
+        )
+        h, w = images[0].shape[:2]
+        cut = np.zeros(size[::-1], bool)
+        for i in some:
+            cut[ys[i] : ys[i] + h, xs[i] : xs[i] + w] = True
+        for img, (x, y), mask in nearest_pieces(images, xs, ys, size):
+            ph, pw = mask.shape
+            mask = mask & ~cut[y : y + ph, x : x + pw] * np.uint8(255)
+            if mask.any():
+                pieces.append((img, (x, y), mask))
     else:
         pieces = cut_pieces(images, xs, ys)
     blender = cv2.detail.MultiBandBlender(0, BANDS)
@@ -653,7 +675,7 @@ def cut_pieces(
         mask = mask.get() if isinstance(mask, cv2.UMat) else mask
         h, w = img.shape[:2]
         full = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-        pieces.append((img, (x, y), full))
+        pieces.append((img, (x, y), cv2.dilate(full, GROW)))
     return pieces
 
 
@@ -683,9 +705,6 @@ def nearest_pieces(
         best[y0:y1, x0:x1][nearer] = dist[nearer]
         owner[y0:y1, x0:x1][nearer] = i
     owner = cv2.resize(owner, size, interpolation=cv2.INTER_NEAREST)
-    # a little more each way, so rounding leaves no gap between
-    # neighbours; where they overlap, the blender evens them out
-    grow = np.ones((2 * math.ceil(1 / SEAM_SCALE) + 1,) * 2, np.uint8)
     margin = 2**BANDS
     pieces = []
     for i, (img, x, y) in enumerate(zip(images, xs, ys, strict=True)):
@@ -693,7 +712,7 @@ def nearest_pieces(
         rows, cols = np.nonzero(mine)
         if not len(rows):
             continue
-        mine = cv2.dilate(mine, grow)
+        mine = cv2.dilate(mine, GROW)
         top, bottom = max(0, rows.min() - margin), rows.max() + 1 + margin
         left, right = max(0, cols.min() - margin), cols.max() + 1 + margin
         pieces.append(
