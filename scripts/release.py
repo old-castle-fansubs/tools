@@ -21,42 +21,29 @@ safe. They climb one rung of exposure at a time:
   torrent PATH   here: read the release from the files and make the torrent
   check TARGET   nebula, read-only: would the site take this release?
   seed TARGET    frost: copy the files there and seed them from transmission
-  stage TARGET   nebula: upload the release, and with --at time its publish
-  publish TARGET public: post to nyaa.si, then the site
+  upload TARGET  nebula: hand the release and its torrent to the site, dated
+                 --at; from then on the site has it, out of sight until then
 
   prepare PATH   all of the steps in order, up to --until (default: all)
-  status TARGET  which steps are done
-  list           what is staged on nebula
-  cancel TARGET  unstage a release from nebula
+  status TARGET  whether frost seeds it and what the site would do with it
 
 TARGET is the release's path or its ID: the first 8 digits of the torrent's
-infohash, shown by torrent and list.
+infohash, shown by torrent.
 
 torrent reads the project title from the name, the episode numbers and
 versions from each file name, and the subtitle languages and episode
 titles from the .mkv files. It keeps the torrent and what it read in
 ~/.cache/oc-release/ID, a cache that only saves hashing the files again.
-Whether a release is seeded, staged or published is always asked of
-frost and nebula themselves.
 
-stage copies this script, the torrent and the release to
-/srv/oldcastle/releases/ID on nebula and installs oc-release-ID.service,
-which publishes it as svc-oldcastle with the credentials in
-/srv/oldcastle/release.env, retrying every 15 minutes until it succeeds.
-With --at it also installs oc-release-ID.timer, which survives reboots
-and fires a release missed while nebula was down as soon as it is back;
-staging again moves or, without --at, removes the timer.
-
-publish starts that service and waits for it, then has frost announce
-the torrent again, as nyaa's tracker turns it away until it is posted;
-after a timed publish, run seed for that. What each site has
-accepted is kept in state.json on nebula, so it never posts twice. --only
-limits it to some of the sites and --dry-run prints what it would send.
-Each site is a Publisher in this script; setting enabled = False on one
-stops posting there (anidex.info, down since late 2026, is off).
+The site keeps the time. It shows an uploaded release from its date on,
+and at that time nebula's oldcastle-publish.timer posts the torrent to
+nyaa.si, so nothing here has to run then; frost's reannounce poller then
+gets nyaa.si's tracker to take the torrent. A release is moved or called
+off by its date in the site's admin, or by deleting it there before then.
 
 --at takes "now", a weekday and time ("mon 18:00", the next one to come),
-"HH:MM" (the next one to come) or "YYYY-MM-DD HH:MM", all Europe/Warsaw.
+"HH:MM" (the next one to come) or "YYYY-MM-DD HH:MM", all Europe/Warsaw;
+what it settles on is shown in UTC too, the time the site's admin shows.
 prepare defaults to the next Monday 18:00, the usual release slot, and
 asks before anything public is set in motion.
 
@@ -65,7 +52,6 @@ Needs mkvtoolnix, rsync and ssh access to frost and nebula.
 
 import argparse
 import base64
-import io
 import json
 import os
 import re
@@ -78,13 +64,13 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Europe/Warsaw")
 DEFAULT_AT = "mon 18:00"
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-STEPS = ["torrent", "check", "seed", "stage", "publish"]
+STEPS = ["torrent", "check", "seed", "upload"]
 
 TRACKERS = [
     "http://anidex.moe:6969/announce",
@@ -101,11 +87,7 @@ TRANSMISSION_LOCAL_ERROR = 3  # 1 and 2 are only tracker warnings
 
 NEBULA = "nebula"
 NEBULA_USER = "svc-oldcastle"
-NEBULA_RELEASES_DIR = "/srv/oldcastle/releases"
-NEBULA_ENV = "/srv/oldcastle/release.env"
 NEBULA_APP_DIR = "/srv/oldcastle/app"
-NEBULA_UV = "/usr/local/bin/uv"
-UNIT_DIR = "/etc/systemd/system"
 
 LANGUAGES = {"eng": "en", "pol": "pl", "rum": "ro", "dut": "nl"}
 
@@ -158,15 +140,18 @@ class Release:
             files=[ReleaseFile(**file) for file in data["files"]], **rest
         )
 
-    def site_payload(self, release_date: str, links: list[str]) -> str:
-        return json.dumps(
-            {
-                "project": self.project,
-                "release_date": release_date,
-                "links": [self.magnet, *links],
-                "files": [asdict(file) for file in self.files],
-            }
-        )
+    def site_payload(
+        self, release_date: str, torrent: bytes | None = None
+    ) -> str:
+        payload: dict[str, Any] = {
+            "project": self.project,
+            "release_date": release_date,
+            "links": [self.magnet],
+            "files": [asdict(file) for file in self.files],
+        }
+        if torrent is not None:
+            payload["torrent"] = base64.b64encode(torrent).decode()
+        return json.dumps(payload)
 
 
 def get_project_title(path: Path) -> str:
@@ -447,24 +432,34 @@ def as_app_user(command: str) -> str:
     return f"sudo -u {NEBULA_USER} -H {command}"
 
 
-def step_check(workspace: Workspace) -> str:
-    release = workspace.load()
+def add_release(payload: str, check: bool) -> str:
+    """Run the site's add_release on nebula; return what it says."""
+    command = (
+        f"{NEBULA_APP_DIR}/.venv/bin/python"
+        f" {NEBULA_APP_DIR}/app/manage.py add_release {'--check ' if check else ''}-"
+    )
     result = run(
-        [
-            "ssh",
-            NEBULA,
-            as_app_user(
-                f"{NEBULA_APP_DIR}/.venv/bin/python"
-                f" {NEBULA_APP_DIR}/app/manage.py add_release --check -"
-            ),
-        ],
-        input=release.site_payload(datetime.now(TZ).isoformat(), []),
+        ["ssh", NEBULA, as_app_user(command)],
+        input=payload,
         capture_output=True,
         text=True,
     )
     if result.returncode:
-        raise RuntimeError(f"the site refuses the release: {result.stderr}")
-    answer = result.stdout.strip()
+        error = result.stderr.strip()
+        if "already has this torrent" in error:
+            error += (
+                "\nTo move a release, change its date in the site's admin;"
+                " to call it off, delete it there."
+            )
+        raise RuntimeError(f"the site refuses the release: {error}")
+    return result.stdout.strip()
+
+
+def step_check(workspace: Workspace) -> str:
+    release = workspace.load()
+    answer = add_release(
+        release.site_payload(datetime.now(TZ).isoformat()), check=True
+    )
     say(f"check: {answer}")
     return answer
 
@@ -597,7 +592,7 @@ def step_seed(
         sleep(2)
 
 
-# --- step: stage ------------------------------------------------------------
+# --- step: upload -----------------------------------------------------------
 
 
 def parse_at(text: str, now: datetime) -> datetime | None:
@@ -632,369 +627,31 @@ def parse_at(text: str, now: datetime) -> datetime | None:
     return at
 
 
-def service_unit(release: Release) -> str:
-    return f"""[Unit]
-Description=Publish {release.name}
-StartLimitIntervalSec=1d
-StartLimitBurst=20
-
-[Service]
-Type=oneshot
-User={NEBULA_USER}
-WorkingDirectory={NEBULA_RELEASES_DIR}/{release.id}
-EnvironmentFile={NEBULA_ENV}
-ExecStart={NEBULA_UV} run --quiet --script release.py nebula-publish .
-Restart=on-failure
-RestartSec=15min
-"""
+def describe_at(at: datetime | None) -> str:
+    """When, as here and as the site's admin shows it."""
+    if at is None:
+        return "now"
+    utc = at.astimezone(ZoneInfo("UTC"))
+    return f"{at:%a %Y-%m-%d %H:%M %Z} ({utc:%H:%M} UTC)"
 
 
-def timer_unit(release: Release, at: datetime) -> str:
-    return f"""[Unit]
-Description=Publish {release.name} at {at:%Y-%m-%d %H:%M %Z}
-
-[Timer]
-OnCalendar={at:%Y-%m-%d %H:%M:%S} Europe/Warsaw
-Persistent=true
-AccuracySec=1s
-
-[Install]
-WantedBy=timers.target
-"""
-
-
-def stage_script(release: Release, staging: str, at: datetime | None) -> str:
-    """The script, run as root on nebula, that stages an uploaded release."""
-    unit = f"oc-release-{release.id}"
-    target = f"{NEBULA_RELEASES_DIR}/{release.id}"
-    if at:
-        timer = f"""systemd-analyze calendar '{at:%Y-%m-%d %H:%M:%S} Europe/Warsaw' >/dev/null
-install -m 644 {staging}/{unit}.timer {UNIT_DIR}/
-systemctl daemon-reload
-systemctl enable {unit}.timer
-systemctl restart {unit}.timer"""
-    else:
-        timer = f"""systemctl disable --now {unit}.timer 2>/dev/null || true
-rm -f {UNIT_DIR}/{unit}.timer
-systemctl daemon-reload"""
-    return f"""set -eu
-install -d -o {NEBULA_USER} -g {NEBULA_USER} -m 750 {target}
-install -o {NEBULA_USER} -g {NEBULA_USER} -m 640 \\
-    {staging}/release.json {staging}/release.py {staging}/release.torrent \\
-    {target}/
-install -m 644 {staging}/{unit}.service {UNIT_DIR}/
-{timer}
-rm -rf {staging}
-cd {target}
-sudo -u {NEBULA_USER} -H {NEBULA_UV} sync --quiet --script release.py
-"""
-
-
-def ssh_root(script: str, **kwargs: Any) -> subprocess.CompletedProcess:
-    return run(["ssh", NEBULA, f"sudo sh -c {shlex.quote(script)}"], **kwargs)
-
-
-def step_stage(workspace: Workspace, at: datetime | None) -> None:
+def step_upload(
+    workspace: Workspace, at: datetime | None, now: datetime | None = None
+) -> str:
+    """Hand the release, its torrent and its date to the site."""
     release = workspace.load()
-    staging = f"/tmp/oc-release-{release.id}"
-    unit = f"oc-release-{release.id}"
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        (tmp_path / "release.json").write_text(
-            workspace.release_path.read_text()
-        )
-        (tmp_path / "release.py").write_bytes(Path(__file__).read_bytes())
-        (tmp_path / "release.torrent").write_bytes(
-            workspace.torrent_path.read_bytes()
-        )
-        (tmp_path / f"{unit}.service").write_text(service_unit(release))
-        if at:
-            (tmp_path / f"{unit}.timer").write_text(timer_unit(release, at))
-        run(["ssh", NEBULA, f"rm -rf {staging}"], check=True)
-        run(["scp", "-q", "-r", tmp, f"{NEBULA}:{staging}"], check=True)
-
-    ssh_root(stage_script(release, staging, at), check=True)
-    when = f"to publish {at:%a %Y-%m-%d %H:%M %Z}" if at else "without a time"
-    say(f"stage: staged on {NEBULA} {when}")
-
-
-# --- step: publish ----------------------------------------------------------
-
-
-def announce_again(
-    release: Release, transmission: Transmission | None = None
-) -> None:
-    """Have frost announce the release to its trackers now.
-
-    nyaa's tracker refuses a torrent until it is posted there, and frost,
-    which seeded it before, waits a long while before asking again.
-    """
-    try:
-        transmission = transmission or frost_transmission()
-        transmission.call("torrent-reannounce", ids=[release.info_hash])
-    except (OSError, RuntimeError) as ex:
-        say(
-            f"publish: frost did not announce it again ({ex}); "
-            f"`release seed {release.id}` does that"
-        )
-
-
-def step_publish(
-    workspace: Workspace,
-    only: list[str],
-    dry_run: bool,
-    transmission: Transmission | None = None,
-) -> None:
-    release = workspace.load()
-    arguments = [*(f"--only={site}" for site in only)]
-    if dry_run:
-        arguments.append("--dry-run")
-    if not only and not dry_run:
-        # the service does it all, and retries if a site is down
-        command = f"systemctl start oc-release-{release.id}.service"
-    else:
-        command = shlex.join(
-            [
-                "systemd-run",
-                "--wait",
-                "--pipe",
-                "--quiet",
-                f"--uid={NEBULA_USER}",
-                f"--property=EnvironmentFile={NEBULA_ENV}",
-                f"--working-directory={NEBULA_RELEASES_DIR}/{release.id}",
-                NEBULA_UV,
-                "run",
-                "--quiet",
-                "--script",
-                "release.py",
-                "nebula-publish",
-                ".",
-                *arguments,
-            ]
-        )
-    result = ssh_root(
-        f"test -d {NEBULA_RELEASES_DIR}/{release.id} || "
-        f"{{ echo 'not staged; run `release stage` first' >&2; exit 3; }}\n"
-        f"{command}"
+    release_date = at or now or datetime.now(TZ)
+    answer = add_release(
+        release.site_payload(
+            release_date.isoformat(), workspace.torrent_path.read_bytes()
+        ),
+        check=False,
     )
-    if result.returncode:
-        raise RuntimeError(
-            f"publish failed; `release status {release.id}` shows what is "
-            "left, and the service retries every 15 minutes"
-        )
-    if dry_run:
-        say("publish: dry run done")
-        return
-    announce_again(release, transmission)
-    say("publish: done")
+    say(f"upload: {answer}, out {describe_at(at)}")
+    return answer
 
 
-# --- nebula, as svc-oldcastle -------------------------------------------
-
-
-class Publisher:
-    """A place publish posts a release to.
-
-    Subclasses register themselves and run in the order they are defined
-    here, so the site, which links to the others, comes last. Set enabled
-    = False on one to stop posting there.
-    """
-
-    registry: ClassVar[list[type["Publisher"]]] = []
-    name: ClassVar[str]
-    enabled: ClassVar[bool] = True
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        Publisher.registry.append(cls)
-
-    def publish(
-        self,
-        release: Release,
-        torrent_path: Path,
-        state: dict[str, Any],
-        dry_run: bool,
-    ) -> str:
-        """Post the release; return its URL there, or "" if it has none."""
-        raise NotImplementedError
-
-
-class Nyaa(Publisher):
-    name = "nyaa.si"
-    url = "https://nyaa.si/api/upload"
-    category = "1_2"  # anime, English-translated
-    information = "https://oldcastle.moe"
-
-    def publish(
-        self,
-        release: Release,
-        torrent_path: Path,
-        state: dict[str, Any],
-        dry_run: bool,
-    ) -> str:
-        data = {
-            "torrent_data": json.dumps(
-                {
-                    "name": release.name,
-                    "category": self.category,
-                    "information": self.information,
-                    "description": "",
-                    "anonymous": False,
-                    "hidden": False,
-                    "complete": release.is_batch,
-                    "remake": False,
-                    "trusted": True,
-                }
-            )
-        }
-        if dry_run:
-            print(f"{self.name}: would post {data}")
-            return ""
-
-        import requests
-
-        with torrent_path.open("rb") as handle:
-            response = requests.post(
-                self.url,
-                auth=(os.environ["NYAA_SI_USER"], os.environ["NYAA_SI_PASS"]),
-                data=data,
-                files={"torrent": (f"{release.name}.torrent", handle)},
-                timeout=120,
-            )
-        response.raise_for_status()
-        result = response.json()
-        if result.get("errors"):
-            raise RuntimeError(f"{self.name}: {result['errors']}")
-        return result["url"]
-
-
-class Anidex(Publisher):
-    name = "anidex.info"
-    enabled = False  # down since late 2026: its DNS points at 127.0.0.1
-    url = "https://anidex.info/api/"
-    category = 1  # anime, subbed
-    language = 1  # English
-
-    def publish(
-        self,
-        release: Release,
-        torrent_path: Path,
-        state: dict[str, Any],
-        dry_run: bool,
-    ) -> str:
-        data: dict[str, Any] = {
-            "subcat_id": self.category,
-            "lang_id": self.language,
-            "tt_api": 1,
-            "private": 0,
-        }
-        if dry_run:
-            print(f"{self.name}: would post {data} and the group's key")
-            return ""
-
-        import requests
-
-        data["api_key"] = os.environ["ANIDEX_API_KEY"]
-        data["group_id"] = os.environ["ANIDEX_GROUP_ID"]
-        with torrent_path.open("rb") as handle:
-            response = requests.post(
-                self.url,
-                data=data,
-                files={"file": (f"{release.name}.torrent", handle)},
-                timeout=120,
-            )
-        response.raise_for_status()
-        if not response.text.startswith("https://"):
-            raise RuntimeError(f"{self.name}: {response.text}")
-        return response.text.strip()
-
-
-class Site(Publisher):
-    name = "oldcastle.moe"
-
-    def publish(
-        self,
-        release: Release,
-        torrent_path: Path,
-        state: dict[str, Any],
-        dry_run: bool,
-    ) -> str:
-        # add_release is idempotent, so this runs on every attempt and
-        # picks up links posted since
-        command = [
-            f"{NEBULA_APP_DIR}/.venv/bin/python",
-            f"{NEBULA_APP_DIR}/app/manage.py",
-            "add_release",
-            "-",
-        ]
-        if dry_run:
-            command.append("--check")
-        payload = release.site_payload(
-            state["release_date"], list(state["links"].values())
-        )
-        run(command, input=payload, text=True, check=True)
-        return ""
-
-
-def publishers() -> list[Publisher]:
-    return [cls() for cls in Publisher.registry if cls.enabled]
-
-
-def nebula_publish(directory: Path, only: list[str], dry_run: bool) -> None:
-    release = Release.from_dict(
-        json.loads((directory / "release.json").read_text())
-    )
-    # keep our lines in order with those of add_release in the journal
-    cast(io.TextIOWrapper, sys.stdout).reconfigure(line_buffering=True)
-    torrent_path = directory / "release.torrent"
-    state_path = directory / "state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
-
-    def save() -> None:
-        if not dry_run:
-            state_path.write_text(json.dumps(state, indent=2))
-
-    # fixed on the first attempt, so that retries update the same release
-    state.setdefault("release_date", datetime.now(TZ).isoformat())
-    links: dict[str, str] = state.setdefault("links", {})
-    save()
-
-    failed = []
-    for publisher in publishers():
-        name = publisher.name
-        if only and name not in only:
-            continue
-        if name in links:
-            print(f"{name}: already posted, {links[name]}")
-            continue
-        try:
-            url = publisher.publish(release, torrent_path, state, dry_run)
-        except Exception as ex:
-            print(f"{name}: {ex}", file=sys.stderr)
-            failed.append(name)
-            continue
-        if url:
-            links[name] = url
-            print(f"{name}: {url}")
-            save()
-
-    if failed:
-        sys.exit(f"failed: {', '.join(failed)}")
-
-
-# --- status, list, cancel -------------------------------------------------
-
-
-def status_script(release_id: str) -> str:
-    unit = f"oc-release-{release_id}"
-    target = f"{NEBULA_RELEASES_DIR}/{release_id}"
-    return f"""
-if [ -d {target} ]; then echo staged=yes; else echo staged=no; fi
-echo timer=$(systemctl show -P NextElapseUSecRealtime {unit}.timer 2>/dev/null)
-echo service=$(systemctl show -P ActiveState {unit}.service 2>/dev/null)/$(systemctl show -P Result {unit}.service 2>/dev/null)
-echo state=$(cat {target}/state.json 2>/dev/null | tr -d '\\n')
-"""
+# --- status -------------------------------------------------------------------
 
 
 def step_status(
@@ -1007,69 +664,18 @@ def step_status(
         status["seeded"] = is_seeding(torrent)
     except Exception as ex:
         status["seeded"] = f"unknown ({ex})"
-
-    result = ssh_root(
-        status_script(release.id), capture_output=True, text=True
-    )
-    remote = dict(
-        line.split("=", 1)
-        for line in result.stdout.splitlines()
-        if "=" in line
-    )
-    status["staged"] = remote.get("staged") == "yes"
-    status["timer"] = remote.get("timer") or None
-    status["service"] = remote.get("service")
-    state = json.loads(remote["state"]) if remote.get("state") else {}
-    status["published"] = state.get("links", {})
-    status["release_date"] = state.get("release_date")
+    try:
+        status["site"] = add_release(
+            release.site_payload(datetime.now(TZ).isoformat()), check=True
+        )
+    except RuntimeError as ex:
+        status["site"] = str(ex)
 
     print(describe(release))
     print()
     for key, value in status.items():
-        print(f"{key + ':':14} {value}")
+        print(f"{key + ':':10} {value}")
     return status
-
-
-def list_releases() -> None:
-    ssh_root(
-        f"""
-systemctl list-timers --all --no-pager 'oc-release-*'
-echo
-for dir in {NEBULA_RELEASES_DIR}/*/; do
-    [ -d "$dir" ] || continue
-    id=$(basename "$dir")
-    name=$(sed -n 's/^  "name": "\\(.*\\)",$/\\1/p' "$dir/release.json")
-    state=$(systemctl show -P ActiveState "oc-release-$id.service")
-    result=$(systemctl show -P Result "oc-release-$id.service")
-    posted=$(grep -c '"https://' "$dir/state.json" 2>/dev/null || true)
-    echo "$id  $name  service $state/$result, posted to ${{posted:-0}}"
-done
-""",
-        check=True,
-    )
-
-
-def cancel_script(release_id: str) -> str:
-    if not re.fullmatch(r"[0-9a-f]{8}", release_id):
-        raise ValueError(f"not a release ID: {release_id}")
-    unit = f"oc-release-{release_id}"
-    return f"""set -eu
-systemctl disable --now {unit}.timer 2>/dev/null || true
-systemctl stop {unit}.service 2>/dev/null || true
-rm -f {UNIT_DIR}/{unit}.timer {UNIT_DIR}/{unit}.service
-systemctl daemon-reload
-rm -rf {NEBULA_RELEASES_DIR}/{release_id}
-echo "unstaged {release_id}"
-"""
-
-
-def cancel(target: str) -> None:
-    release_id = (
-        target
-        if re.fullmatch(r"[0-9a-f]{8}", target)
-        else resolve(target).dir.name
-    )
-    ssh_root(cancel_script(release_id), check=True)
 
 
 # --- prepare: all of it ---------------------------------------------------
@@ -1100,15 +706,11 @@ def prepare(
         step_check(workspace)
     if last >= STEPS.index("seed"):
         step_seed(workspace)
-    if last >= STEPS.index("stage"):
-        public = last >= STEPS.index("publish")
-        when = f"{at:%a %Y-%m-%d %H:%M %Z}" if at else "right away"
-        if public and not confirm(f"Publish {release.name} {when}?", yes):
-            say("Stopped before staging; nothing public is set up.")
+    if last >= STEPS.index("upload"):
+        if not confirm(f"Release {release.name} {describe_at(at)}?", yes):
+            say("Stopped before the upload; nothing public is set up.")
             return
-        step_stage(workspace, at if public else None)
-        if public and at is None:
-            step_publish(workspace, only=[], dry_run=False)
+        step_upload(workspace, at)
 
 
 def parse_args() -> argparse.Namespace:
@@ -1127,34 +729,19 @@ def parse_args() -> argparse.Namespace:
     for name, help in [
         ("check", "ask the site whether it would take the release"),
         ("seed", "seed the release from frost"),
-        ("status", "show which steps are done"),
-        ("cancel", "unstage the release from nebula"),
+        ("status", "show what frost and the site have of it"),
     ]:
         add(name, help).add_argument("target", help="the path or the ID")
 
-    stage = add("stage", "upload the release to nebula")
-    stage.add_argument("target", help="the path or the ID")
-    stage.add_argument(
-        "--at", help="also time its publish (see above); without it, untimed"
+    upload = add("upload", "hand the release to the site, dated --at")
+    upload.add_argument("target", help="the path or the ID")
+    upload.add_argument(
+        "--at",
+        default=DEFAULT_AT,
+        help=f'when it comes out, Europe/Warsaw (default: "{DEFAULT_AT}")',
     )
-    stage.add_argument(
-        "-y", "--yes", action="store_true", help="don't ask before timing it"
-    )
-
-    publish = add("publish", "post the release now")
-    publish.add_argument("target", help="the path or the ID")
-    publish.add_argument(
-        "--only",
-        action="append",
-        choices=[publisher.name for publisher in publishers()],
-        default=[],
-        help="post only to this site; can be repeated",
-    )
-    publish.add_argument(
-        "-n", "--dry-run", action="store_true", help="print, don't post"
-    )
-    publish.add_argument(
-        "-y", "--yes", action="store_true", help="don't ask before posting"
+    upload.add_argument(
+        "-y", "--yes", action="store_true", help="don't ask before uploading"
     )
 
     prepare_parser = add("prepare", "run the steps in order")
@@ -1164,24 +751,17 @@ def parse_args() -> argparse.Namespace:
     prepare_parser.add_argument(
         "--at",
         default=DEFAULT_AT,
-        help=f'when to publish, Europe/Warsaw (default: "{DEFAULT_AT}")',
+        help=f'when it comes out, Europe/Warsaw (default: "{DEFAULT_AT}")',
     )
     prepare_parser.add_argument(
         "--until",
         choices=STEPS,
-        default="publish",
-        help="the last step to run (default: publish, that is all)",
+        default="upload",
+        help="the last step to run (default: upload, that is all)",
     )
     prepare_parser.add_argument(
-        "-y", "--yes", action="store_true", help="don't ask before publishing"
+        "-y", "--yes", action="store_true", help="don't ask before uploading"
     )
-
-    add("list", "show what is staged on nebula")
-
-    nebula = subparsers.add_parser("nebula-publish")  # what nebula runs
-    nebula.add_argument("dir", type=Path)
-    nebula.add_argument("--only", action="append", default=[])
-    nebula.add_argument("--dry-run", action="store_true")
 
     return parser.parse_args()
 
@@ -1206,30 +786,16 @@ def run_mode(args: argparse.Namespace) -> None:
             step_check(resolve(args.target))
         case "seed":
             step_seed(resolve(args.target))
-        case "stage":
+        case "upload":
             workspace = resolve(args.target)
-            at = parse_at(args.at, now) if args.at else None
-            if args.at and at is None:
-                raise ValueError("stage --at now: use `release publish`")
+            at = parse_at(args.at, now)
             name = workspace.load().name
-            if at and not confirm(f"Publish {name} at {at:%c}?", args.yes):
-                return
-            step_stage(workspace, at)
-        case "publish":
-            workspace = resolve(args.target)
-            name = workspace.load().name
-            if args.dry_run or confirm(f"Publish {name} now?", args.yes):
-                step_publish(workspace, args.only, args.dry_run)
+            if confirm(f"Release {name} {describe_at(at)}?", args.yes):
+                step_upload(workspace, at, now)
         case "prepare":
             prepare(args.path, parse_at(args.at, now), args.until, args.yes)
         case "status":
             step_status(resolve(args.target))
-        case "list":
-            list_releases()
-        case "cancel":
-            cancel(args.target)
-        case "nebula-publish":
-            nebula_publish(args.dir, args.only, args.dry_run)
 
 
 if __name__ == "__main__":

@@ -93,11 +93,18 @@ mux *args:
 preview *args:
     @{{ run }} {{ quote(scripts / "preview.py") }} "$@"
 
-# Release on nyaa.si, anidex.info and the site, seeded from frost
+# Hand a release to the site, which puts it out on nyaa.si; seeded from frost
 [group('release')]
 [no-cd]
 release *args:
     @{{ run }} {{ quote(scripts / "release.py") }} "$@"
+
+# Put the reannounce poller on frost; DSM's Task Scheduler runs it
+[group('release')]
+install-frost:
+    ssh frost 'mkdir -p ~/bin'
+    scp -q {{ quote(justfile_directory() / "frost" / "reannounce.sh") }} frost:bin/oc-reannounce.sh
+    ssh frost 'chmod 755 ~/bin/oc-reannounce.sh && echo "installed: $HOME/bin/oc-reannounce.sh"'
 
 # Chart the progress of the ongoing projects
 [group('tracking')]

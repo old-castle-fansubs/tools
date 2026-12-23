@@ -1,7 +1,13 @@
+import base64
 import io
 import json
+import os
+import shutil
 import subprocess
+import threading
+from collections.abc import Iterator
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +50,7 @@ class FakeRun:
         self.mkv: dict[str, Any] = {}
         self.subtitles: dict[str, str] = {}
         self.returncode = 0
-        self.on_scp: Any = None
+        self.stderr = "refused"
 
     def __call__(
         self, command: list[str], **kwargs: Any
@@ -56,14 +62,12 @@ class FakeRun:
             stdout = json.dumps(self.mkv[Path(command[2]).name])
         elif command[0] == "mkvextract":
             stdout = self.subtitles[Path(command[4]).name]
-        elif command[0] == "scp" and self.on_scp:
-            self.on_scp(Path(command[-2]))
         elif command[:2] == ["ssh", "-G"]:
             stdout = "user dash\nhostname 192.0.2.5\n"
         if kwargs.get("check") and self.returncode:
             raise subprocess.CalledProcessError(self.returncode, command)
         return subprocess.CompletedProcess(
-            command, self.returncode, stdout=stdout, stderr="refused"
+            command, self.returncode, stdout=stdout, stderr=self.stderr
         )
 
     def ssh_scripts(self) -> list[str]:
@@ -395,57 +399,7 @@ def test_seed_ignores_tracker_warnings(batch: Path, fake_run: FakeRun) -> None:
     assert transmission.calls == ["torrent-add"]
 
 
-# --- stage --------------------------------------------------------------------
-
-
-def test_stage_with_a_time(batch: Path, fake_run: FakeRun) -> None:
-    workspace = release.step_torrent(batch)
-    made = workspace.load()
-    uploaded: dict[str, str] = {}
-    fake_run.on_scp = lambda path: uploaded.update(
-        {p.name: p.read_text(errors="replace") for p in path.iterdir()}
-    )
-    at = datetime(2026, 12, 14, 18, tzinfo=TZ)
-
-    release.step_stage(workspace, at)
-
-    unit = f"oc-release-{made.id}"
-    assert sorted(uploaded) == sorted(
-        [
-            "release.json",
-            "release.py",
-            "release.torrent",
-            f"{unit}.service",
-            f"{unit}.timer",
-        ]
-    )
-    assert (
-        "OnCalendar=2026-12-14 18:00:00 Europe/Warsaw"
-        in uploaded[f"{unit}.timer"]
-    )
-    assert "Persistent=true" in uploaded[f"{unit}.timer"]
-    service = uploaded[f"{unit}.service"]
-    assert "User=svc-oldcastle" in service
-    assert f"WorkingDirectory=/srv/oldcastle/releases/{made.id}" in service
-    assert "nebula-publish ." in service
-    assert "Restart=on-failure" in service
-    script = fake_run.ssh_scripts()[-1]
-    assert f"systemctl enable {unit}.timer" in script
-    assert "systemd-analyze calendar" in script
-
-
-def test_stage_without_a_time_drops_the_timer(
-    batch: Path, fake_run: FakeRun
-) -> None:
-    workspace = release.step_torrent(batch)
-    unit = f"oc-release-{workspace.load().id}"
-    release.step_stage(workspace, None)
-    script = fake_run.ssh_scripts()[-1]
-    assert f"disable --now {unit}.timer" in script
-    assert f"enable {unit}.timer" not in script
-
-
-# --- publish ------------------------------------------------------------------
+# --- upload -------------------------------------------------------------------
 
 
 @pytest.fixture(name="frost", autouse=True)
@@ -455,277 +409,85 @@ def fixture_frost(monkeypatch: pytest.MonkeyPatch) -> FakeTransmission:
     return frost
 
 
-def test_publish_starts_the_service(
-    batch: Path, fake_run: FakeRun, frost: FakeTransmission
+def test_upload_hands_the_site_the_torrent_and_date(
+    batch: Path, fake_run: FakeRun
 ) -> None:
     workspace = release.step_torrent(batch)
-    release.step_publish(workspace, only=[], dry_run=False)
-    assert frost.calls == ["torrent-reannounce"]
-    script = fake_run.ssh_scripts()[-1]
-    assert (
-        f"systemctl start oc-release-{workspace.load().id}.service" in script
-    )
-    assert "not staged" in script
+    at = datetime(2026, 12, 25, 19, tzinfo=TZ)
 
+    release.step_upload(workspace, at)
 
-def test_publish_only_and_dry_run(
-    batch: Path, fake_run: FakeRun, frost: FakeTransmission
-) -> None:
-    workspace = release.step_torrent(batch)
-    release.step_publish(workspace, only=["nyaa.si"], dry_run=True)
-    assert frost.calls == []
-    script = fake_run.ssh_scripts()[-1]
-    assert "systemd-run --wait --pipe" in script
-    assert "--uid=svc-oldcastle" in script
-    assert "--only=nyaa.si --dry-run" in script
-
-
-def test_publish_away_from_frost(
-    batch: Path,
-    fake_run: FakeRun,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    def unreachable() -> Any:
-        raise ConnectionError("no route to host")
-
-    monkeypatch.setattr(release, "frost_transmission", unreachable)
-    workspace = release.step_torrent(batch)
-    release.step_publish(workspace, only=[], dry_run=False)
-    assert "`release seed" in capsys.readouterr().err
-
-
-def test_publish_failed(batch: Path, fake_run: FakeRun) -> None:
-    workspace = release.step_torrent(batch)
-    fake_run.returncode = 3
-    with pytest.raises(RuntimeError, match="release status"):
-        release.step_publish(workspace, only=[], dry_run=False)
-
-
-# --- what nebula runs -------------------------------------------------------
-
-
-@pytest.fixture(name="staged")
-def fixture_staged(batch: Path, tmp_path: Path) -> Path:
-    workspace = release.step_torrent(batch)
-    directory = tmp_path / "staged"
-    directory.mkdir()
-    (directory / "release.json").write_text(workspace.release_path.read_text())
-    (directory / "release.torrent").write_bytes(
+    (script,) = fake_run.ssh_scripts()
+    assert "add_release -" in script
+    assert "--check" not in script
+    assert script.startswith("sudo -u svc-oldcastle")
+    payload = json.loads(fake_run.inputs[-1] or "")
+    assert payload["release_date"] == "2026-12-25T19:00:00+01:00"
+    assert payload["links"] == [workspace.load().magnet]
+    assert base64.b64decode(payload["torrent"]) == (
         workspace.torrent_path.read_bytes()
     )
-    return directory
 
 
-class FakePublisher:
-    def __init__(self, sites: "FakeSites", name: str, url: str) -> None:
-        self.sites = sites
-        self.name = name
-        self.url = url
+def test_upload_now(batch: Path, fake_run: FakeRun) -> None:
+    workspace = release.step_torrent(batch)
 
-    def publish(
-        self, _release: Any, _torrent: Path, state: dict, dry_run: bool
-    ) -> str:
-        if self.name in self.sites.down:
-            raise RuntimeError(f"{self.name} is down")
-        self.sites.posts.append(self.name)
-        if self.name == "oldcastle.moe":
-            self.sites.site_states.append(
-                {**json.loads(json.dumps(state)), "dry_run": dry_run}
-            )
-            return ""
-        return "" if dry_run else self.url
+    release.step_upload(workspace, None, now=MONDAY_EVENING)
+
+    payload = json.loads(fake_run.inputs[-1] or "")
+    assert payload["release_date"] == MONDAY_EVENING.isoformat()
 
 
-class FakeSites:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.down: set[str] = set()
-        self.posts: list[str] = []
-        self.site_states: list[dict[str, Any]] = []
-        fakes = [
-            FakePublisher(self, "nyaa.si", "https://nyaa.si/view/1"),
-            FakePublisher(self, "other", "https://other/2"),
-            FakePublisher(self, "oldcastle.moe", ""),
-        ]
-        monkeypatch.setattr(release, "publishers", lambda: fakes)
+def test_upload_refused(batch: Path, fake_run: FakeRun) -> None:
+    workspace = release.step_torrent(batch)
+    fake_run.returncode = 1
+    with pytest.raises(RuntimeError, match="refuses"):
+        release.step_upload(workspace, None)
 
 
-def test_publishers() -> None:
-    assert [cls.name for cls in release.Publisher.registry] == [
-        "nyaa.si",
-        "anidex.info",
-        "oldcastle.moe",
-    ]
-    assert [p.name for p in release.publishers()] == [
-        "nyaa.si",
-        "oldcastle.moe",
-    ]
-
-
-def test_disabling_a_publisher(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(release.Nyaa, "enabled", False)
-    assert [p.name for p in release.publishers()] == ["oldcastle.moe"]
-
-
-def test_only_offers_enabled_publishers(
-    monkeypatch: pytest.MonkeyPatch,
+def test_upload_of_a_moved_release_points_at_the_admin(
+    batch: Path, fake_run: FakeRun
 ) -> None:
-    monkeypatch.setattr(
-        "sys.argv", ["release", "publish", "x", "--only", "anidex.info"]
-    )
-    with pytest.raises(SystemExit):
-        release.parse_args()
+    workspace = release.step_torrent(batch)
+    fake_run.returncode = 1
+    fake_run.stderr = "CommandError: the site already has this torrent: X"
+    with pytest.raises(RuntimeError, match="change its date in the site"):
+        release.step_upload(workspace, None)
 
 
-def test_nebula_publish(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sites = FakeSites(monkeypatch)
-    release.nebula_publish(staged, only=[], dry_run=False)
-
-    assert sites.posts == ["nyaa.si", "other", "oldcastle.moe"]
-    (site,) = sites.site_states
-    assert list(site["links"].values()) == [
-        "https://nyaa.si/view/1",
-        "https://other/2",
-    ]
-    state = json.loads((staged / "state.json").read_text())
-    assert state["links"] == {
-        "nyaa.si": "https://nyaa.si/view/1",
-        "other": "https://other/2",
-    }
-
-
-def test_nebula_publish_retries_only_what_failed(
-    staged: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("at", "expected"),
+    [
+        (None, "now"),
+        (
+            datetime(2026, 12, 25, 19, tzinfo=TZ),
+            "Fri 2026-12-25 19:00 CET (18:00 UTC)",
+        ),
+        (
+            datetime(2027, 7, 5, 18, tzinfo=TZ),
+            "Mon 2027-07-05 18:00 CEST (16:00 UTC)",
+        ),
+    ],
+)
+def test_describe_at_shows_both_clocks(
+    at: datetime | None, expected: str
 ) -> None:
-    sites = FakeSites(monkeypatch)
-    sites.down = {"nyaa.si"}
-    with pytest.raises(SystemExit, match="nyaa.si"):
-        release.nebula_publish(staged, only=[], dry_run=False)
-    assert sites.posts == ["other", "oldcastle.moe"]
-
-    sites.down = set()
-    release.nebula_publish(staged, only=[], dry_run=False)
-    assert sites.posts == [
-        "other",
-        "oldcastle.moe",
-        "nyaa.si",
-        "oldcastle.moe",
-    ]
-
-    first, second = sites.site_states
-    assert first["release_date"] == second["release_date"]
-    assert len(second["links"]) == 2
+    assert release.describe_at(at) == expected
 
 
-def test_nebula_publish_site_down(
-    staged: Path, monkeypatch: pytest.MonkeyPatch
+def test_status(
+    batch: Path, fake_run: FakeRun, frost: FakeTransmission
 ) -> None:
-    sites = FakeSites(monkeypatch)
-    sites.down = {"oldcastle.moe"}
-    with pytest.raises(SystemExit, match="oldcastle.moe"):
-        release.nebula_publish(staged, only=[], dry_run=False)
-    sites.down = set()
-    release.nebula_publish(staged, only=[], dry_run=False)
-    assert sites.posts == ["nyaa.si", "other", "oldcastle.moe"]
+    workspace = release.step_torrent(batch)
+    frost.states = [torrent(6, 1.0)]
+
+    status = release.step_status(workspace)
+
+    assert status["seeded"] is True
+    assert "add_release --check -" in fake_run.ssh_scripts()[-1]
 
 
-def test_nebula_publish_only(
-    staged: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sites = FakeSites(monkeypatch)
-    release.nebula_publish(staged, only=["other"], dry_run=False)
-    assert sites.posts == ["other"]
-
-
-def test_nebula_publish_dry_run_keeps_nothing(
-    staged: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sites = FakeSites(monkeypatch)
-    release.nebula_publish(staged, only=[], dry_run=True)
-    assert sites.posts == ["nyaa.si", "other", "oldcastle.moe"]
-    assert sites.site_states[0]["dry_run"] is True
-    assert not (staged / "state.json").exists()
-
-
-def staged_release(staged: Path) -> Any:
-    return release.Release.from_dict(
-        json.loads((staged / "release.json").read_text())
-    )
-
-
-def test_nyaa(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import requests
-
-    sent: dict[str, Any] = {}
-
-    class Response:
-        def raise_for_status(self) -> None:
-            pass
-
-        def json(self) -> dict[str, Any]:
-            return {"url": "https://nyaa.si/view/9"}
-
-    def post(url: str, **kwargs: Any) -> Response:
-        sent.update(kwargs, url=url)
-        return Response()
-
-    monkeypatch.setattr(requests, "post", post)
-    monkeypatch.setenv("NYAA_SI_USER", "user")
-    monkeypatch.setenv("NYAA_SI_PASS", "pass")
-
-    url = release.Nyaa().publish(
-        staged_release(staged), staged / "release.torrent", {}, False
-    )
-
-    assert url == "https://nyaa.si/view/9"
-    assert sent["url"] == "https://nyaa.si/api/upload"
-    assert sent["auth"] == ("user", "pass")
-    data = json.loads(sent["data"]["torrent_data"])
-    assert data["name"] == "[OldCastle] Show"
-    assert data["category"] == "1_2"
-    assert data["complete"] is True
-
-
-def test_site(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[list[str], dict[str, Any]]] = []
-    monkeypatch.setattr(
-        release,
-        "run",
-        lambda command, **kwargs: calls.append((command, kwargs)),
-    )
-    state = {
-        "release_date": "2026-12-14T18:00:00+01:00",
-        "links": {"nyaa.si": "https://nyaa.si/view/1"},
-    }
-
-    url = release.Site().publish(
-        staged_release(staged), staged / "release.torrent", state, True
-    )
-
-    assert url == ""
-    ((command, kwargs),) = calls
-    assert command[-3:] == ["add_release", "-", "--check"]
-    payload = json.loads(kwargs["input"])
-    assert payload["release_date"] == state["release_date"]
-    assert payload["links"][1:] == ["https://nyaa.si/view/1"]
-
-
-def test_dry_run_sends_nothing(
-    staged: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import requests
-
-    monkeypatch.setattr(
-        requests, "post", lambda *_, **__: pytest.fail("posted")
-    )
-    for publisher in [release.Nyaa(), release.Anidex()]:
-        result = publisher.publish(
-            staged_release(staged), staged / "release.torrent", {}, True
-        )
-        assert result == ""
-
-
-# --- prepare, cancel ------------------------------------------------------------
+# --- prepare --------------------------------------------------------------------
 
 
 @pytest.fixture(name="steps")
@@ -736,12 +498,7 @@ def fixture_steps(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
             release, f"step_{name}", lambda _w, name=name: calls.append(name)
         )
     monkeypatch.setattr(
-        release, "step_stage", lambda _w, at: calls.append(("stage", at))
-    )
-    monkeypatch.setattr(
-        release,
-        "step_publish",
-        lambda _w, only, dry_run: calls.append(("publish", only, dry_run)),
+        release, "step_upload", lambda _w, at: calls.append(("upload", at))
     )
     return calls
 
@@ -751,23 +508,15 @@ def test_prepare_until_seed(batch: Path, steps: list[Any]) -> None:
     assert steps == ["check", "seed"]
 
 
-def test_prepare_until_stage_sets_no_time(
-    batch: Path, steps: list[Any]
-) -> None:
-    at = datetime(2026, 12, 14, 18, tzinfo=TZ)
-    release.prepare(batch, at, until="stage", yes=False)
-    assert steps == ["check", "seed", ("stage", None)]
-
-
 def test_prepare_with_a_time(batch: Path, steps: list[Any]) -> None:
     at = datetime(2026, 12, 14, 18, tzinfo=TZ)
-    release.prepare(batch, at, until="publish", yes=True)
-    assert steps == ["check", "seed", ("stage", at)]
+    release.prepare(batch, at, until="upload", yes=True)
+    assert steps == ["check", "seed", ("upload", at)]
 
 
 def test_prepare_now(batch: Path, steps: list[Any]) -> None:
-    release.prepare(batch, None, until="publish", yes=True)
-    assert steps == ["check", "seed", ("stage", None), ("publish", [], False)]
+    release.prepare(batch, None, until="upload", yes=True)
+    assert steps == ["check", "seed", ("upload", None)]
 
 
 def test_prepare_declined(
@@ -775,16 +524,8 @@ def test_prepare_declined(
 ) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _: "n")
-    release.prepare(batch, None, until="publish", yes=False)
+    release.prepare(batch, None, until="upload", yes=False)
     assert steps == ["check", "seed"]
-
-
-def test_cancel_script() -> None:
-    script = release.cancel_script("30fc302b")
-    assert "disable --now oc-release-30fc302b.timer" in script
-    assert "rm -rf /srv/oldcastle/releases/30fc302b" in script
-    with pytest.raises(ValueError):
-        release.cancel_script("../etc")
 
 
 # --- errors -------------------------------------------------------------------
@@ -817,7 +558,7 @@ def test_errors_end_in_one_line(
         raise error
 
     monkeypatch.setattr(release, "run_mode", fail)
-    monkeypatch.setattr("sys.argv", ["release", "list"])
+    monkeypatch.setattr("sys.argv", ["release", "status", "x"])
     with pytest.raises(SystemExit) as exit_info:
         release.main()
     assert str(exit_info.value.code).startswith(message)
@@ -828,14 +569,149 @@ def test_bugs_still_show_a_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
         raise KeyError("bug")
 
     monkeypatch.setattr(release, "run_mode", fail)
-    monkeypatch.setattr("sys.argv", ["release", "list"])
+    monkeypatch.setattr("sys.argv", ["release", "status", "x"])
     with pytest.raises(KeyError):
         release.main()
 
 
-def test_restaging_keeps_what_was_published(batch: Path) -> None:
-    made = release.read_release(batch)
-    script = release.stage_script(made, "/tmp/staging", None)
-    target = f"/srv/oldcastle/releases/{made.id}"
-    assert "state.json" not in script
-    assert f"rm -rf {target}" not in script
+# --- frost: announce again once out -------------------------------------------
+
+REANNOUNCE = Path(__file__).resolve().parent.parent / "frost" / "reannounce.sh"
+OUT = "ab" * 20
+NOT_ON_NYAA = "cd" * 20
+
+
+def feed_entry(info_hash: str, links: str) -> str:
+    magnet = f"magnet:?xt=urn:btih:{info_hash.upper()}&amp;amp;dn=x"
+    return (
+        "<entry><title>A release</title><content type='html'>"
+        f"&lt;a href='{magnet}'&gt;Magnet&lt;/a&gt;{links}"
+        "</content></entry>"
+    )
+
+
+class FakeFrost:
+    """The site's feed and frost's transmission, over HTTP."""
+
+    def __init__(self) -> None:
+        self.feed = "<feed>{}</feed>".format(
+            feed_entry(OUT, " · &lt;a href='https://nyaa.si/view/42'&gt;")
+            + feed_entry(NOT_ON_NYAA, "")
+        )
+        self.announced_ok = False
+        self.calls: list[dict[str, Any]] = []
+
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        frost = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+            def reply(self, code: int, body: str, **headers: str) -> None:
+                self.send_response(code)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def do_GET(self) -> None:
+                self.reply(200, frost.feed)
+
+            def do_POST(self) -> None:
+                length = int(self.headers["Content-Length"])
+                call = json.loads(self.rfile.read(length))
+                if self.headers.get("X-Transmission-Session-Id") != "s1":
+                    self.reply(409, "", **{"X-Transmission-Session-Id": "s1"})
+                    return
+                frost.calls.append(call)
+                torrents = [
+                    {
+                        "hashString": info_hash,
+                        "name": f"Release {info_hash[:2]}",
+                        "trackerStats": [
+                            {
+                                "announce": "http://nyaa.tracker.wf:7777/announce",
+                                "lastAnnounceSucceeded": frost.announced_ok,
+                            },
+                            {
+                                "announce": "udp://tracker.uw0.xyz:6969",
+                                "lastAnnounceSucceeded": True,
+                            },
+                        ],
+                    }
+                    for info_hash in call["arguments"].get("ids", [])
+                ]
+                reply = {
+                    "result": "success",
+                    "arguments": {"torrents": torrents},
+                }
+                self.reply(200, json.dumps(reply))
+
+        return Handler
+
+
+@pytest.fixture(name="frost_http")
+def fixture_frost_http() -> Iterator[tuple[FakeFrost, dict[str, str]]]:
+    if not (shutil.which("curl") and shutil.which("jq")):
+        pytest.skip("needs curl and jq")
+    frost = FakeFrost()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), frost.handler())
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    env = {
+        **os.environ,
+        "FEED_URL": f"{base}/feed/",
+        "RPC_URL": f"{base}/transmission/rpc",
+    }
+    yield frost, env
+    server.shutdown()
+
+
+def reannounce(env: dict[str, str]) -> str:
+    return subprocess.run(
+        ["sh", str(REANNOUNCE)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout
+
+
+def test_reannounce_asks_again_for_a_release_on_nyaa(
+    frost_http: tuple[FakeFrost, dict[str, str]],
+) -> None:
+    frost, env = frost_http
+
+    output = reannounce(env)
+
+    get, again = frost.calls
+    assert get["method"] == "torrent-get"
+    assert get["arguments"]["ids"] == [OUT]  # not the one off nyaa.si
+    assert again == {
+        "method": "torrent-reannounce",
+        "arguments": {"ids": [OUT]},
+    }
+    assert output == "announced again: Release ab\n"
+
+
+def test_reannounce_leaves_a_torrent_the_tracker_took(
+    frost_http: tuple[FakeFrost, dict[str, str]],
+) -> None:
+    frost, env = frost_http
+    frost.announced_ok = True
+
+    assert reannounce(env) == ""
+    assert [call["method"] for call in frost.calls] == ["torrent-get"]
+
+
+def test_reannounce_with_nothing_on_nyaa(
+    frost_http: tuple[FakeFrost, dict[str, str]],
+) -> None:
+    frost, env = frost_http
+    frost.feed = "<feed>" + feed_entry(NOT_ON_NYAA, "") + "</feed>"
+
+    assert reannounce(env) == ""
+    assert frost.calls == []
