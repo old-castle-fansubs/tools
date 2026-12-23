@@ -135,7 +135,14 @@ test *files:
         name=${name#test_}
         script="scripts/${name//_/-}.py"
         cutoff=$(sed -n 's/^# exclude-newer = "\(.*\)"$/\1/p' "$script")
+        # exceptions, as `# exclude-newer-package = { name = "date", ... }`
+        exceptions=()
+        for exception in $(sed -n 's/^# exclude-newer-package = { *\(.*\) *}$/\1/p' "$script" \
+            | tr -d ' "' | tr ',' ' '); do
+            exceptions+=(--exclude-newer-package "$exception")
+        done
         uv run --quiet --no-project ${cutoff:+--exclude-newer "$cutoff"} \
+            ${exceptions[@]+"${exceptions[@]}"} \
             --with-requirements "$script" --with pytest==9.2.0 \
             pytest --quiet --no-header -p no:cacheprovider "$file" || status=1
     done
