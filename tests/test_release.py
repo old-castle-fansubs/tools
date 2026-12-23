@@ -84,6 +84,7 @@ def fixture_fake_run(monkeypatch: pytest.MonkeyPatch) -> FakeRun:
 @pytest.fixture(autouse=True)
 def fixture_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("OC_RELEASES", str(tmp_path / "releases"))
     return tmp_path / "cache" / "oc-release"
 
 
@@ -117,8 +118,8 @@ def make_episode(
 
 @pytest.fixture(name="batch")
 def fixture_batch(tmp_path: Path, fake_run: FakeRun) -> Path:
-    directory = tmp_path / "[OldCastle] Show"
-    directory.mkdir()
+    directory = tmp_path / "releases" / "show" / "[OldCastle] Show"
+    directory.mkdir(parents=True)
     make_episode(directory, 1, fake_run, "The first day")
     make_episode(directory, 2, fake_run, "Episode 2 - A storm")
     return directory
@@ -323,12 +324,15 @@ class FakeTransmission:
     def __init__(self, states: list[dict[str, Any] | None]) -> None:
         self.states = states
         self.calls: list[str] = []
+        self.added: dict[str, Any] = {}
 
     def get(self, _info_hash: str) -> dict[str, Any] | None:
         return self.states.pop(0) if len(self.states) > 1 else self.states[0]
 
-    def call(self, method: str, **_arguments: Any) -> Any:
+    def call(self, method: str, **arguments: Any) -> Any:
         self.calls.append(method)
+        if method == "torrent-add":
+            self.added = arguments
         return {}
 
 
@@ -361,8 +365,58 @@ def test_seed_new(batch: Path, fake_run: FakeRun) -> None:
     )
     release.step_seed(workspace, transmission, sleep=lambda _: None)
     assert transmission.calls == ["torrent-add"]
+    assert transmission.added["download-dir"] == "/data/oc/releases/show"
     (rsync,) = rsyncs(fake_run)
-    assert rsync[-2:] == [str(batch), "frost:/volume1/data/oc/releases/"]
+    assert rsync[-2:] == [str(batch), "frost:/volume1/data/oc/releases/show/"]
+
+
+def test_seed_an_episode_where_it_lies(batch: Path, fake_run: FakeRun) -> None:
+    episode = batch / "[OldCastle] Show - 01 [ABCD1001].mkv"
+    workspace = release.step_torrent(episode)
+    transmission = FakeTransmission([None, torrent(6, 1.0)])
+    release.step_seed(workspace, transmission, sleep=lambda _: None)
+    place = "show/[OldCastle] Show"
+    assert transmission.added["download-dir"] == f"/data/oc/releases/{place}"
+    (rsync,) = rsyncs(fake_run)
+    assert rsync[-1] == f"frost:/volume1/data/oc/releases/{place}/"
+
+
+def test_seed_refuses_a_release_outside_the_shows(
+    tmp_path: Path, fake_run: FakeRun
+) -> None:
+    stray = make_episode(tmp_path, 3, fake_run, "Lost")
+    workspace = release.step_torrent(stray)
+    transmission = FakeTransmission([None])
+    with pytest.raises(ValueError, match="move it there first"):
+        release.step_seed(workspace, transmission, sleep=lambda _: None)
+    assert rsyncs(fake_run) == []
+
+
+@pytest.mark.parametrize(
+    ("which", "expected"),
+    [
+        ("1", "[OldCastle] Show/[OldCastle] Show - 01 [ABCD1001].mkv"),
+        ("02", "[OldCastle] Show/[OldCastle] Show - 02 [ABCD1002].mkv"),
+        ("batch", "[OldCastle] Show"),
+    ],
+)
+def test_find_release(batch: Path, which: str, expected: str) -> None:
+    assert release.find_release("show", which) == batch.parent / expected
+
+
+@pytest.mark.parametrize(
+    ("slug", "which", "error"),
+    [
+        ("nope", "1", "the shows are show"),
+        ("show", "7", "0 of episode 7"),
+        ("show", "first", "neither an episode number"),
+    ],
+)
+def test_find_release_refuses(
+    batch: Path, slug: str, which: str, error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        release.find_release(slug, which)
 
 
 def test_seed_incomplete_verifies_again(
