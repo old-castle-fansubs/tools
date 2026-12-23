@@ -1,13 +1,15 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
-#     "ass-tag-parser==2.4.1",
+#     "ass-tag-parser==2.5.0",
 #     "fonttools==4.68.0",
 #     "pysubs2==1.9.1",
 # ]
 #
 # [tool.uv]
 # exclude-newer = "2026-11-25T00:00:00Z"
+# # our own package, released after the cutoff and without dependencies
+# exclude-newer-package = { ass-tag-parser = "2026-12-24T00:00:00Z" }
 # ///
 """Mux an episode into a release.
 
