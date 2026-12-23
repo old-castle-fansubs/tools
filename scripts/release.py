@@ -155,6 +155,35 @@ def say(text: str = "") -> None:
     print(text, file=sys.stderr)
 
 
+STEP_TITLES = {
+    "torrent": "read the files and make the torrent (here)",
+    "check": "ask the site whether it would take it (nebula, changes nothing)",
+    "seed": "seed it from frost",
+    "upload": "hand it to the site, dated (it is set in motion from here)",
+}
+# the step prepare is in, whose lines go under its heading; None alone
+heading: str | None = None
+
+
+def bar(fraction: float, width: int = 24) -> str:
+    """A progress bar with its percentage."""
+    fraction = min(max(fraction, 0.0), 1.0)
+    filled = round(fraction * width)
+    return f"[{'#' * filled}{'.' * (width - filled)}] {fraction * 100:3.0f}%"
+
+
+def report(step: str, text: str, progress: bool = False) -> None:
+    """A step's line: under prepare's heading for it, else "step: text".
+    A progress line is redrawn in place until the next line."""
+    prefix = "      " if heading == step else f"{step}: "
+    line = f"\r{prefix}{text}"
+    print(
+        line if progress else line + "\033[K",
+        end="" if progress else "\n",
+        file=sys.stderr,
+    )
+
+
 # --- reading the release from the files ---------------------------------
 
 
@@ -281,11 +310,22 @@ def get_subtitle_tracks(info: Any) -> list[tuple[int, str | None]]:
 def extract_text(ass_text: str) -> str:
     import ass_tag_parser
 
-    return "".join(
-        item.text
-        for item in ass_tag_parser.parse_ass(ass_text)
-        if isinstance(item, ass_tag_parser.AssText)
-    ).replace("\\N", " ")
+    try:
+        text = "".join(
+            item.text
+            for item in ass_tag_parser.parse_ass(ass_text)
+            if isinstance(item, ass_tag_parser.AssText)
+        )
+    except ass_tag_parser.ParseError:
+        # libass takes what the parser refuses, such as a \t that started
+        # before its line, as baked effects write it; the text is the same
+        text = re.sub(r"{[^}]*}", "", ass_text)
+    return text.replace("\\N", " ")
+
+
+def is_drawing(ass_text: str) -> bool:
+    """Whether a line draws shapes (\\p1 and up) instead of writing text."""
+    return bool(re.search(r"\\p[1-9]", ass_text))
 
 
 def find_episode_title(ass_text: str) -> str | None:
@@ -293,6 +333,8 @@ def find_episode_title(ass_text: str) -> str | None:
 
     titles: list[tuple[str, str]] = []
     for event in ass_parser.read_ass(ass_text).events:
+        if is_drawing(event.text):
+            continue
         if event.actor == "[episode title]" or (
             event.actor == "[title]"
             and "series" not in event.style_name.lower()
@@ -325,6 +367,45 @@ def extract_subtitles(path: Path, track_id: int) -> str:
     ).stdout
 
 
+def subs_dir() -> Path:
+    """Where the subtitles live, a directory per show's slug."""
+    return Path(os.environ.get("OC_SUBS") or Path.home() / "oc/subs")
+
+
+def find_bsub(file_path: Path, number: int | None) -> Path | None:
+    """The .bsub an episode was muxed from: subs/SLUG/NN.bsub, the slug
+    being the show's directory in releases_dir()."""
+    if number is None:
+        return None
+    try:
+        relative = file_path.resolve().relative_to(releases_dir().resolve())
+    except ValueError:
+        return None
+    show = subs_dir() / relative.parts[0]
+    for name in [f"{number:02d}", f"{number:03d}", str(number)]:
+        if (show / f"{name}.bsub").exists():
+            return show / f"{name}.bsub"
+    return None
+
+
+def bsub_episode_title(text: str) -> str | None:
+    """The English text of a .bsub's first [episode title] line, the Polish
+    if it has none. The .mkv may have it only drawn in shapes."""
+    blocks = re.split(r"\n\s*\n", text)
+    for block in blocks:
+        lines = block.strip().splitlines()
+        if not lines or not lines[0].rstrip().endswith("| [episode title]"):
+            continue
+        texts: dict[str, str] = {}
+        for line in lines[1:]:
+            if match := re.match(r"\s+(\w+): (.*)", line):
+                texts[match[1]] = match[2]
+        for language in ["en", "pl"]:
+            if title := extract_text(texts.get(language, "")).strip():
+                return title
+    return None
+
+
 def read_release(path: Path) -> Release:
     files = []
     for file_path in get_media_paths(path):
@@ -336,18 +417,22 @@ def read_release(path: Path) -> Release:
             (track for track in tracks if track[1] == "en"),
             tracks[0] if tracks else None,
         )
+        number = get_episode_number(file_path.name)
+        bsub = find_bsub(file_path, number)
+        if bsub:
+            episode_title = bsub_episode_title(bsub.read_text())
+        elif title_track:
+            episode_title = find_episode_title(
+                extract_subtitles(file_path, title_track[0])
+            )
+        else:
+            episode_title = None
         files.append(
             ReleaseFile(
                 file_name=file_path.name,
                 file_version=get_version(file_path.name),
-                episode_number=get_episode_number(file_path.name),
-                episode_title=(
-                    find_episode_title(
-                        extract_subtitles(file_path, title_track[0])
-                    )
-                    if title_track
-                    else None
-                ),
+                episode_number=number,
+                episode_title=episode_title,
                 languages=languages,
             )
         )
@@ -426,10 +511,9 @@ def build_torrent(path: Path, torrent_path: Path) -> Any:
     torrent.piece_size = min(torrent.piece_size, MAX_PIECE_SIZE)
 
     def callback(_torrent: Any, _path: str, done: int, total: int) -> None:
-        print(f"\rhashing {done}/{total} pieces", end="", file=sys.stderr)
+        report("torrent", f"hashing {bar(done / total)}", progress=True)
 
     torrent.generate(callback=callback, interval=1)
-    say()
     torrent.write(torrent_path, overwrite=True)
     return torrent
 
@@ -437,7 +521,7 @@ def build_torrent(path: Path, torrent_path: Path) -> Any:
 def step_torrent(path: Path) -> Workspace:
     path = path.resolve()
     if workspace := find_workspace(path):
-        say(f"torrent: already made, {workspace.dir}")
+        report("torrent", f"\u2713 already made, {workspace.dir}")
         return workspace
 
     release = read_release(path)
@@ -451,7 +535,7 @@ def step_torrent(path: Path) -> Workspace:
         workspace.dir.mkdir(exist_ok=True)
         torrent_path.replace(workspace.torrent_path)
     workspace.save(release)
-    say(f"torrent: made {release.id}, {workspace.dir}")
+    report("torrent", f"\u2713 made {release.id}, {workspace.dir}")
     return workspace
 
 
@@ -509,7 +593,7 @@ def step_check(workspace: Workspace) -> str:
     answer = add_release(
         release.site_payload(datetime.now(TZ).isoformat()), check=True
     )
-    say(f"check: {answer}")
+    report("check", f"\u2713 {answer}")
     return answer
 
 
@@ -590,11 +674,15 @@ def step_seed(
     torrent = transmission.get(release.info_hash)
     if is_seeding(torrent):
         transmission.call("torrent-reannounce", ids=[release.info_hash])
-        say("seed: frost is already seeding it, announced it again")
+        report(
+            "seed", "\u2713 frost is already seeding it, announced it again"
+        )
         return
 
     place = frost_place(release.source)
-    say(f"seed: copying {release.name} to {FROST}:{FROST_DATA_DIR}/{place}")
+    report(
+        "seed", f"copying {release.name} to {FROST}:{FROST_DATA_DIR}/{place}"
+    )
     # releases_dir() is frost's own, so this usually finds nothing to copy
     run(
         [
@@ -630,14 +718,15 @@ def step_seed(
         if torrent["error"] == TRANSMISSION_LOCAL_ERROR:
             raise RuntimeError(f"transmission: {torrent['errorString']}")
         if is_seeding(torrent):
-            say("\rseed: frost is seeding it" + " " * 10)
+            report(
+                "seed",
+                f"\u2713 frost is seeding it from {FROST_DOWNLOAD_DIR}/{place}",
+            )
             return
         if torrent["status"] in {1, 2}:
             progress = torrent["recheckProgress"] * 100
-            print(
-                f"\rseed: frost verifying {progress:.0f}%",
-                end="",
-                file=sys.stderr,
+            report(
+                "seed", f"frost verifying {bar(progress / 100)}", progress=True
             )
         elif torrent["status"] in {3, 4}:  # downloading: the data is off
             raise RuntimeError(
@@ -702,7 +791,7 @@ def step_upload(
         ),
         check=False,
     )
-    say(f"upload: {answer}, out {describe_at(at)}")
+    report("upload", f"\u2713 {answer}, out {describe_at(at)}")
     return answer
 
 
@@ -744,28 +833,57 @@ def confirm(question: str, yes: bool) -> bool:
     return input(f"{question} [y/N] ").strip().lower() == "y"
 
 
+def begin(step: str, until: str) -> None:
+    """Print the heading of one of prepare's steps."""
+    global heading
+    heading = step
+    number, total = STEPS.index(step) + 1, STEPS.index(until) + 1
+    say()
+    say(f"[{number}/{total}] {step:8}{STEP_TITLES[step]}")
+
+
 def prepare(
     path: Path,
     at: datetime | None,
     until: str,
     yes: bool,
 ) -> None:
+    global heading
     last = STEPS.index(until)
-    workspace = step_torrent(path)
-    release = workspace.load()
-    say()
-    say(describe(release))
-    say()
+    say(f"Releasing {path.name}, out {describe_at(at)}")
+    if until != "upload":
+        say(f"Stopping after {until}; nothing public is set up.")
+    try:
+        begin("torrent", until)
+        workspace = step_torrent(path)
+        release = workspace.load()
+        say()
+        for line in describe(release).splitlines():
+            say(f"      {line}")
 
-    if last >= STEPS.index("check"):
-        step_check(workspace)
-    if last >= STEPS.index("seed"):
-        step_seed(workspace)
-    if last >= STEPS.index("upload"):
-        if not confirm(f"Release {release.name} {describe_at(at)}?", yes):
-            say("Stopped before the upload; nothing public is set up.")
-            return
-        step_upload(workspace, at)
+        if last >= STEPS.index("check"):
+            begin("check", until)
+            step_check(workspace)
+        if last >= STEPS.index("seed"):
+            begin("seed", until)
+            step_seed(workspace)
+        if last >= STEPS.index("upload"):
+            begin("upload", until)
+            question = f"      Release {release.name} {describe_at(at)}?"
+            if not confirm(question, yes):
+                say()
+                say("Stopped before the upload; nothing public is set up.")
+                return
+            step_upload(workspace, at)
+    finally:
+        heading = None
+    say()
+    if last == STEPS.index("upload"):
+        when = "now" if at is None else f"on {describe_at(at)}"
+        say(f"Done. The site shows it and posts it to nyaa.si {when}.")
+        say("Frost seeds it, and nothing here has to run then.")
+    else:
+        say(f"Done up to {until}; nothing public is set up.")
 
 
 def parse_args() -> argparse.Namespace:

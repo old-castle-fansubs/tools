@@ -85,6 +85,7 @@ def fixture_fake_run(monkeypatch: pytest.MonkeyPatch) -> FakeRun:
 def fixture_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("OC_RELEASES", str(tmp_path / "releases"))
+    monkeypatch.setenv("OC_SUBS", str(tmp_path / "subs"))
     return tmp_path / "cache" / "oc-release"
 
 
@@ -221,6 +222,20 @@ def test_subtitle_tracks() -> None:
             "The storm",
         ),
         ([dialogue("[title]", "Show", style="Series title")], None),
+        (
+            # baked effects: a title drawn in shapes, a fade begun earlier
+            [
+                dialogue(
+                    "[episode title]",
+                    r"{\t(-13,1730,\alpha&H00&)\p1}m 0 0 l 9 9",
+                ),
+                dialogue(
+                    "[episode title]",
+                    r"{\t(-55,1688,\alpha&H00&)}From the Sea",
+                ),
+            ],
+            "From the Sea",
+        ),
         ([dialogue("", "Hello")], None),
     ],
 )
@@ -772,3 +787,51 @@ def test_reannounce_with_nothing_on_nyaa(
 
     assert reannounce(env) == ""
     assert frost.calls == []
+
+
+def test_prepare_heads_each_step(
+    batch: Path, steps: list[Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    release.prepare(batch, None, until="seed", yes=False)
+    err = capsys.readouterr().err
+    headings = [line for line in err.splitlines() if line.startswith("[")]
+    assert [h.split()[0:2] for h in headings] == [
+        ["[1/3]", "torrent"],
+        ["[2/3]", "check"],
+        ["[3/3]", "seed"],
+    ]
+    assert "✓ made" in err
+    assert err.rstrip().endswith("Done up to seed; nothing public is set up.")
+
+
+BSUB = """[Script Info]
+Title: Show - 01
+
+[Events]
+
+0:00:51.134 0:00:57.220 Episode title | [episode title]
+  ja: 初恋
+  pl: {\\pos(320,382)}Pierwsza miłość
+  en: {\\pos(320,382)\\t(300,2043,\\alpha&H00&)}First Love
+  postprocess: water_in()
+
+0:23:20.524 0:23:22.985 Episode title | [episode title]
+  en: From the Sea, with Love
+"""
+
+
+def test_bsub_episode_title() -> None:
+    assert release.bsub_episode_title(BSUB) == "First Love"
+    assert release.bsub_episode_title(BSUB.replace("  en: {", "  xx: {")) == (
+        "Pierwsza miłość"
+    )
+
+
+def test_read_release_takes_the_title_from_the_bsub(
+    batch: Path, tmp_path: Path
+) -> None:
+    show = tmp_path / "subs" / "show"
+    show.mkdir(parents=True)
+    (show / "01.bsub").write_text(BSUB)
+    titles = [f.episode_title for f in release.read_release(batch).files]
+    assert titles == ["First Love", "A storm"]
