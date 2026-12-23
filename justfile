@@ -102,9 +102,8 @@ release *args:
 # Put the reannounce poller on frost; DSM's Task Scheduler runs it
 [group('release')]
 install-frost:
-    ssh frost 'mkdir -p ~/bin'
-    scp -q {{ quote(justfile_directory() / "frost" / "reannounce.sh") }} frost:bin/oc-reannounce.sh
-    ssh frost 'chmod 755 ~/bin/oc-reannounce.sh && echo "installed: $HOME/bin/oc-reannounce.sh"'
+    ssh frost 'mkdir -p ~/bin && cat > ~/bin/oc-reannounce.sh && chmod 755 ~/bin/oc-reannounce.sh && echo "installed: $HOME/bin/oc-reannounce.sh"' \
+        < {{ quote(justfile_directory() / "frost" / "reannounce.sh") }}
 
 # Chart the progress of the ongoing projects
 [group('tracking')]
