@@ -647,6 +647,9 @@ def export_bsub(path: Path, output_dir: Path) -> list[Path]:
     command, env = bubblesub2_command(checkout)
     command += ["-m", "bubblesub2.export", str(path), *languages]
     command += ["-o", str(output_dir)]
+    # the scripts that bake text into drawings take the release's fonts,
+    # not wherever the editor's fonts_dir setting points
+    command += ["--fonts-dir", str(FONTS_REPO)]
     print("$", shlex.join(command))
     result = subprocess.run(
         command, env=env, stdout=subprocess.PIPE, text=True, check=False

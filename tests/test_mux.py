@@ -171,7 +171,7 @@ def test_export_bsub_runs_bubblesub2(
     def fake_run(command, env, **kwargs):  # noqa: ANN001, ANN003
         calls.append(command)
         assert env["PYTHONPATH"] == "/checkout"
-        written = "".join(f"{out}/01-{lang}.ass\n" for lang in command[-5:-2])
+        written = "".join(f"{out}/01-{lang}.ass\n" for lang in command[-7:-4])
         return mux.subprocess.CompletedProcess(command, 0, written)
 
     monkeypatch.setenv("OC_BUBBLESUB2", "/checkout")
@@ -200,6 +200,8 @@ def test_export_bsub_runs_bubblesub2(
         "en",
         "-o",
         str(out),
+        "--fonts-dir",
+        str(mux.FONTS_REPO),
     ]
 
 
