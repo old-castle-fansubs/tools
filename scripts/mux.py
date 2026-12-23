@@ -25,9 +25,10 @@ language. A .bsub file (bubblesub2's multilingual format) gives a track
 for each language it has that mux knows, exported by bubblesub2 itself
 -- line breaks and scripted effects baked in -- from the checkout that
 $OC_BUBBLESUB2 names (the justfile defaults it to
-~/work/priv/bubblesub2). The fonts the subtitles use are attached,
-looked up in the fonts repo next to this one, $XDG_CONFIG_HOME/oc-fonts,
-~/.local/share/fonts and /usr/share/fonts/{TTF,OTF}.
+~/work/priv/bubblesub2). The fonts the subtitles use are attached, from
+the fonts repo next to this one ($OC_FONTS) and nowhere else: a font
+missing there stops the mux, after offering to copy it in when
+fontconfig has it installed, so every release's fonts are in the repo.
 
 Chapters come from [chapter] lines in the subtitles, one title per
 language. A title starting with "#" is left out and one starting with "$"
@@ -52,9 +53,10 @@ import shelve
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import zlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -86,14 +88,13 @@ def xdg_dir(name: str, default: str) -> Path:
 
 
 SHELVE_PATH = xdg_dir("XDG_CACHE_HOME", ".cache") / "oc-tools.dat"
-FONT_DIRS = [
-    # the oc fonts repo, a sibling of this one
-    Path(__file__).resolve().parent.parent.parent / "fonts",
-    xdg_dir("XDG_CONFIG_HOME", ".config") / "oc-fonts",
-    Path("~/.local/share/fonts").expanduser(),
-    Path("/usr/share/fonts/TTF"),
-    Path("/usr/share/fonts/OTF"),
-]
+# the fonts a release carries come from here: the oc fonts repo, a sibling
+# of this one
+FONTS_REPO = Path(
+    os.environ.get("OC_FONTS")
+    or Path(__file__).resolve().parent.parent.parent / "fonts"
+)
+FONT_SUFFIXES = {".ttf", ".otf", ".ttc"}
 
 
 KNOWN_LANGUAGES = ("en", "pl", "ro", "nl", "ja")
@@ -478,35 +479,93 @@ def get_fonts(font_paths: Iterable[Path]) -> dict[Path, Font]:
         return fonts
 
 
-def filter_fonts(
-    used_font_styles: Iterable[StyleInfo], font_paths: Iterable[Path]
-) -> set[Path]:
-    fonts = get_fonts(font_paths)
-
-    ret: set[Path] = set()
-    for style in sorted(used_font_styles, key=lambda s: s.family):
-        candidates = []
-        for font_path, font in fonts.items():
-            if style.family.lower() in [n.lower() for n in font.names]:
-                weight = (font.is_bold == (style.weight > 400)) + (
-                    font.is_italic == style.is_italic
-                )
-                candidates.append((weight, font_path))
-        candidates.sort(key=lambda i: -i[0])
-
-        print(
-            f"({style.family}, {style.weight}, {style.is_italic})".ljust(40),
-            end=" -> ",
+def best_font(
+    style: StyleInfo, fonts: dict[Path, Font]
+) -> tuple[int, Path] | None:
+    """The font of `style`'s family that best fits its weight and slant,
+    with how many of the two it fits (2: both; else libass fakes the rest)."""
+    candidates = [
+        (
+            (font.is_bold == (style.weight > 400))
+            + (font.is_italic == style.is_italic),
+            path,
         )
+        for path, font in fonts.items()
+        if style.family.lower() in (name.lower() for name in font.names)
+    ]
+    return max(
+        candidates, key=lambda item: (item[0], str(item[1])), default=None
+    )
 
-        if candidates:
-            selected_font_path = candidates[0][1]
-            ret.add(selected_font_path)
-            print(f'"{selected_font_path.resolve()}"')
-        else:
-            print("-")
 
-    return ret
+def installed_fonts(family: str) -> dict[Path, Font]:
+    """The fonts fontconfig has installed for `family`."""
+    try:
+        result = subprocess.run(
+            ["fc-list", "--format", "%{file}\\n", f":family={family}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    return get_fonts(Path(line) for line in result.stdout.splitlines() if line)
+
+
+def ask(question: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    return input(f"{question} [y/N] ").strip().lower() == "y"
+
+
+def resolve_fonts(
+    used_font_styles: Iterable[StyleInfo],
+    repo: Path,
+    installed: Callable[[str], dict[Path, Font]] = installed_fonts,
+    confirm: Callable[[str], bool] = ask,
+) -> set[Path]:
+    """The fonts in `repo` for the styles used, copying in, when confirmed,
+    one that fontconfig has and the repo lacks or has a worse fit of. Any
+    style left without a font is an error."""
+    fonts = get_fonts(
+        path
+        for path in sorted(repo.rglob("*"))
+        if path.suffix.lower() in FONT_SUFFIXES and path.is_file()
+    )
+    chosen: set[Path] = set()
+    missing: list[str] = []
+    for style in sorted(
+        set(used_font_styles), key=lambda s: (s.family, s.weight)
+    ):
+        label = f"({style.family}, {style.weight}, {style.is_italic})"
+        found = best_font(style, fonts)
+        if found is None or found[0] < 2:
+            outside = best_font(style, installed(style.family))
+            if outside and (found is None or outside[0] > found[0]):
+                target = repo / outside[1].name
+                if confirm(
+                    f"{label}: not in {repo}, but installed as {outside[1]}. Copy it there?"
+                ):
+                    shutil.copy2(outside[1], target)
+                    fonts[target] = get_fonts([target])[target]
+                    found = (outside[0], target)
+        if found is None:
+            print(f"{label.ljust(40)} -> NOT FOUND")
+            missing.append(label)
+            continue
+        note = (
+            ""
+            if found[0] == 2
+            else " (no exact weight or slant; libass fakes it)"
+        )
+        print(f'{label.ljust(40)} -> "{found[1]}"{note}')
+        chosen.add(found[1])
+    if missing:
+        raise RuntimeError(
+            f"Fonts not in {repo}: {', '.join(missing)}. Add them there "
+            "(and commit them) before muxing."
+        )
+    return chosen
 
 
 def get_crc32(path: Path) -> int:
@@ -667,20 +726,12 @@ def main() -> None:
     subs = sort_subs(subs)
 
     with header("Collecting fonts"):
-        available_font_paths: list[Path] = []
-        for directory in FONT_DIRS:
-            if directory.exists():
-                available_font_paths += list(directory.iterdir())
-
-        if not available_font_paths:
-            raise RuntimeError("No fonts found")
-
+        if not FONTS_REPO.is_dir():
+            raise RuntimeError(f"No fonts repo at {FONTS_REPO}")
         used_font_styles: list[StyleInfo] = list(
             sum([list(get_used_font_styles(sub)) for sub in subs], [])
         )
-        source_font_paths = filter_fonts(
-            used_font_styles, available_font_paths
-        )
+        source_font_paths = resolve_fonts(used_font_styles, FONTS_REPO)
 
     with header("Collecting chapters"):
         chapters = list(get_chapters(subs, video))
