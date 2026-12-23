@@ -9,9 +9,15 @@
 # [tool.uv]
 # exclude-newer = "2026-11-25T00:00:00Z"
 # ///
-"""Mux an episode into a release, run from the episode's directory.
+"""Mux an episode into a release.
 
-    mux 05 -v 2
+    mux mako 05 -v 2
+    mux 05 -v 2        (from the show's subs directory)
+
+With a SLUG, mux works in ~/oc/subs/SLUG ($OC_SUBS) and moves the release
+to ~/oc/releases/SLUG ($OC_RELEASES) when it is done; EP may leave out the
+leading zeros there. With EP alone it works in the current directory and
+leaves the release there.
 
 Picks up source/EP.* as the video and every file here named EP, EP-* or
 *-EP as a subtitle track: English first, then Polish, then the rest by
@@ -44,6 +50,7 @@ import os
 import re
 import shelve
 import shlex
+import shutil
 import subprocess
 import tempfile
 import zlib
@@ -227,7 +234,12 @@ def parse_args() -> argparse.Namespace:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("ep", help="episode, as in source/EP.*")
+    parser.add_argument(
+        "show",
+        metavar="[SLUG] EP",
+        nargs="+",
+        help="episode, as in source/EP.*",
+    )
     parser.add_argument(
         "-v",
         "--version",
@@ -585,6 +597,26 @@ def export_bsub(path: Path, output_dir: Path) -> list[Path]:
     return [Path(line) for line in result.stdout.splitlines() if line]
 
 
+def show_dir(env: str, default: str, slug: str) -> Path:
+    return Path(os.environ.get(env) or Path.home() / default) / slug
+
+
+def locate(slug: str, episode: str) -> tuple[Path, str, Path]:
+    """Where an episode of the show `slug` is muxed, its name as the files
+    there spell it, and where its release goes."""
+    work_dir = show_dir("OC_SUBS", "oc/subs", slug)
+    if not work_dir.is_dir():
+        raise RuntimeError(f"No {work_dir}")
+    names = [episode]
+    if episode.isdigit():
+        names += [f"{int(episode):02d}", f"{int(episode):03d}"]
+    stems = {path.stem for path in (work_dir / "source").glob("*")}
+    name = next((name for name in names if name in stems), None)
+    if name is None:
+        raise RuntimeError(f"No video file for {episode} in {work_dir}/source")
+    return work_dir, name, show_dir("OC_RELEASES", "oc/releases", slug)
+
+
 def get_video_path(episode: str) -> Path:
     for path in Path("source").iterdir():
         if path.stem == episode:
@@ -610,8 +642,16 @@ def sort_subs(subs: Iterable[Subtitles]) -> list[Subtitles]:
 
 def main() -> None:
     args = parse_args()
-    episode = args.ep
     version = args.version
+    release_dir: Path | None = None
+    match args.show:
+        case [episode]:
+            pass
+        case [slug, episode]:
+            work_dir, episode, release_dir = locate(slug, episode)
+            os.chdir(work_dir)
+        case _:
+            raise SystemExit("mux: give [SLUG] EP")
 
     exported_dir = Path(tempfile.mkdtemp(prefix="mux-"))
     subs_paths: list[Path] = []
@@ -682,6 +722,11 @@ def main() -> None:
             get_file_name(group_name, title, version, get_crc32(muxed_path))
         )
         muxed_path.rename(target_path)
+        if release_dir:
+            release_dir.mkdir(parents=True, exist_ok=True)
+            target_path = Path(
+                shutil.move(target_path, release_dir / target_path.name)
+            )
         print(target_path)
 
 
