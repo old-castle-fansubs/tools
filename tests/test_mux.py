@@ -287,3 +287,61 @@ def test_locate_refuses(
 ) -> None:
     with pytest.raises(RuntimeError, match=error):
         mux.locate(slug, episode)
+
+
+NOTO = Path("/usr/share/fonts/noto/NotoSans-Regular.ttf")
+REGULAR = mux.StyleInfo("Noto Sans", 400, False)
+
+
+@pytest.fixture
+def font_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if not NOTO.exists():
+        pytest.skip("no Noto Sans")
+    monkeypatch.setattr(mux, "SHELVE_PATH", tmp_path / "cache")
+
+
+def test_fonts_come_from_the_repo(tmp_path: Path, font_cache: None) -> None:
+    repo = tmp_path / "fonts"
+    repo.mkdir()
+    (repo / "noto.ttf").write_bytes(NOTO.read_bytes())
+
+    assert mux.resolve_fonts([REGULAR], repo, installed=lambda _: {}) == {
+        repo / "noto.ttf"
+    }
+
+
+def test_a_font_missing_everywhere_stops_the_mux(
+    tmp_path: Path, font_cache: None
+) -> None:
+    with pytest.raises(RuntimeError, match="Noto Sans"):
+        mux.resolve_fonts([REGULAR], tmp_path, installed=lambda _: {})
+
+
+@pytest.mark.parametrize("copy", [True, False])
+def test_an_installed_font_is_copied_in_when_confirmed(
+    tmp_path: Path, font_cache: None, copy: bool
+) -> None:
+    repo = tmp_path / "fonts"
+    repo.mkdir()
+    asked: list[str] = []
+
+    def confirm(question: str) -> bool:
+        asked.append(question)
+        return copy
+
+    def resolve() -> set[Path]:
+        return mux.resolve_fonts(
+            [REGULAR],
+            repo,
+            installed=lambda family: mux.get_fonts([NOTO]),
+            confirm=confirm,
+        )
+
+    if copy:
+        assert resolve() == {repo / NOTO.name}
+        assert (repo / NOTO.name).read_bytes() == NOTO.read_bytes()
+    else:
+        with pytest.raises(RuntimeError, match="Noto Sans"):
+            resolve()
+        assert not (repo / NOTO.name).exists()
+    assert len(asked) == 1 and str(NOTO) in asked[0]
