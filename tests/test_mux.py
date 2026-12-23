@@ -254,3 +254,36 @@ def test_without_english_the_first_track_is_the_default(
     args = mux.subtitle_args(subs)
     assert args[1:4] == ["0:pol", "--default-track-flag", "0:yes"]
     assert args[6:9] == ["0:jpn", "--default-track-flag", "0:no"]
+
+
+@pytest.fixture(name="shows")
+def fixture_shows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("OC_SUBS", str(tmp_path / "subs"))
+    monkeypatch.setenv("OC_RELEASES", str(tmp_path / "releases"))
+    source = tmp_path / "subs" / "mako" / "source"
+    source.mkdir(parents=True)
+    (source / "01.mkv").touch()
+    (source / "12.mkv").touch()
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("episode", "name"), [("01", "01"), ("1", "01"), ("12", "12")]
+)
+def test_locate(shows: Path, episode: str, name: str) -> None:
+    assert mux.locate("mako", episode) == (
+        shows / "subs" / "mako",
+        name,
+        shows / "releases" / "mako",
+    )
+
+
+@pytest.mark.parametrize(
+    ("slug", "episode", "error"),
+    [("nope", "1", "No .*nope"), ("mako", "2", "No video file for 2")],
+)
+def test_locate_refuses(
+    shows: Path, slug: str, episode: str, error: str
+) -> None:
+    with pytest.raises(RuntimeError, match=error):
+        mux.locate(slug, episode)
