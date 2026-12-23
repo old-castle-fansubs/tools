@@ -190,10 +190,13 @@ def test_version_needs_a_crc() -> None:
 
 
 def test_subtitle_tracks() -> None:
-    assert release.get_subtitle_tracks(mkv_info("eng", "und", "pol")) == [
+    assert release.get_subtitle_tracks(
+        mkv_info("eng", "und", "pol", "jpn")
+    ) == [
         (2, "en"),
         (3, None),
         (4, "pl"),
+        (5, "ja"),
     ]
     with pytest.raises(ValueError, match="xxx"):
         release.get_subtitle_tracks(mkv_info("xxx"))

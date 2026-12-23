@@ -94,7 +94,7 @@ NEBULA = "nebula"
 NEBULA_USER = "svc-oldcastle"
 NEBULA_APP_DIR = "/srv/oldcastle/app"
 
-LANGUAGES = {"eng": "en", "pol": "pl", "rum": "ro", "dut": "nl"}
+LANGUAGES = {"eng": "en", "pol": "pl", "rum": "ro", "dut": "nl", "jpn": "ja"}
 
 
 def releases_dir() -> Path:
