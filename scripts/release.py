@@ -12,7 +12,8 @@
 # ///
 """Release a file or a batch directory on nyaa.si and the site.
 
-    release prepare "[OldCastle] Title - 05 [ABCD1005].mkv" --at "mon 18:00"
+    release prepare mako 05 --at "mon 18:00"
+    release prepare mako batch --at "mon 18:00"
 
 A release goes out in steps. Each step can be run on its own, checks what
 is already done and does only the rest, so running one again is always
@@ -24,10 +25,14 @@ safe. They climb one rung of exposure at a time:
   upload TARGET  nebula: hand the release and its torrent to the site, dated
                  --at; from then on the site has it, out of sight until then
 
-  prepare PATH   all of the steps in order, up to --until (default: all)
+  prepare PATH   all of the steps in order, up to --until (default: all);
+  prepare SLUG EPISODE|batch   the same for an episode of the show in
+                 ~/oc/releases/SLUG, or the show's one batch directory
   status TARGET  whether frost seeds it and what the site would do with it
 
-TARGET is the release's path or its ID: the first 8 digits of the torrent's
+Releases live in ~/oc/releases/SLUG/ ($OC_RELEASES), the slug the site and
+the subs use; that directory is frost's, and frost seeds each release from
+where it lies there. TARGET is the release's path or its ID: the first 8 digits of the torrent's
 infohash, shown by torrent.
 
 torrent reads the project title from the name, the episode numbers and
@@ -63,7 +68,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -90,6 +95,50 @@ NEBULA_USER = "svc-oldcastle"
 NEBULA_APP_DIR = "/srv/oldcastle/app"
 
 LANGUAGES = {"eng": "en", "pol": "pl", "rum": "ro", "dut": "nl"}
+
+
+def releases_dir() -> Path:
+    """Where the releases live, a directory per show's slug."""
+    return Path(os.environ.get("OC_RELEASES") or Path.home() / "oc/releases")
+
+
+def find_release(slug: str, which: str) -> Path:
+    """The release of a show's episode, or with "batch" its batch directory."""
+    show = releases_dir() / slug
+    if not show.is_dir():
+        shows = sorted(d.name for d in releases_dir().iterdir() if d.is_dir())
+        raise ValueError(f"no {show}; the shows are {', '.join(shows)}")
+    if which == "batch":
+        found = sorted(d for d in show.iterdir() if d.is_dir())
+        what = "batch directory"
+    elif which.isdigit():
+        pattern = re.compile(
+            rf" - 0*{int(which)}(v\d+)? \[[0-9A-F]{{8}}\]\.mkv"
+        )
+        found = sorted(
+            f for f in show.rglob("*.mkv") if pattern.search(f.name)
+        )
+        what = f"episode {which}"
+    else:
+        raise ValueError(f'"{which}" is neither an episode number nor "batch"')
+    if len(found) != 1:
+        names = "".join(f"\n  {f}" for f in found)
+        raise ValueError(f"{len(found)} of {what} in {show}{names}")
+    return found[0]
+
+
+def frost_place(source: str) -> PurePosixPath:
+    """The directory a release lies in, under releases_dir() and frost's."""
+    path = Path(source).resolve()
+    try:
+        relative = path.relative_to(releases_dir().resolve())
+    except ValueError:
+        raise ValueError(
+            f"{path} is not in {releases_dir()}/SLUG/; move it there first"
+        ) from None
+    if len(relative.parts) < 2:
+        raise ValueError(f"{path} is not in a show's {releases_dir()}/SLUG/")
+    return PurePosixPath(*relative.parent.parts)
 
 
 def cache_dir() -> Path:
@@ -544,15 +593,18 @@ def step_seed(
         say("seed: frost is already seeding it, announced it again")
         return
 
-    say(f"seed: copying {release.name} to {FROST}:{FROST_DATA_DIR}")
+    place = frost_place(release.source)
+    say(f"seed: copying {release.name} to {FROST}:{FROST_DATA_DIR}/{place}")
+    # releases_dir() is frost's own, so this usually finds nothing to copy
     run(
         [
             "rsync",
             "-a",
+            "--protect-args",  # the remote path has spaces and brackets
             "--partial",
             "--info=progress2",
             release.source,
-            f"{FROST}:{FROST_DATA_DIR}/",
+            f"{FROST}:{FROST_DATA_DIR}/{place}/",
         ],
         check=True,
     )
@@ -562,7 +614,10 @@ def step_seed(
             metainfo=base64.b64encode(
                 workspace.torrent_path.read_bytes()
             ).decode(),
-            **{"download-dir": FROST_DOWNLOAD_DIR, "paused": False},
+            **{
+                "download-dir": f"{FROST_DOWNLOAD_DIR}/{place}",
+                "paused": False,
+            },
         )
     else:
         transmission.call("torrent-verify", ids=[release.info_hash])
@@ -746,7 +801,12 @@ def parse_args() -> argparse.Namespace:
 
     prepare_parser = add("prepare", "run the steps in order")
     prepare_parser.add_argument(
-        "path", type=Path, help="the .mkv or batch dir"
+        "release", help="the .mkv or batch dir, or the show's SLUG"
+    )
+    prepare_parser.add_argument(
+        "episode",
+        nargs="?",
+        help='after a SLUG: the episode number, or "batch"',
     )
     prepare_parser.add_argument(
         "--at",
@@ -793,7 +853,12 @@ def run_mode(args: argparse.Namespace) -> None:
             if confirm(f"Release {name} {describe_at(at)}?", args.yes):
                 step_upload(workspace, at, now)
         case "prepare":
-            prepare(args.path, parse_at(args.at, now), args.until, args.yes)
+            path = (
+                find_release(args.release, args.episode)
+                if args.episode
+                else Path(args.release)
+            )
+            prepare(path, parse_at(args.at, now), args.until, args.yes)
         case "status":
             step_status(resolve(args.target))
 
