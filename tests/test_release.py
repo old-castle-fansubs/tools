@@ -671,6 +671,8 @@ class FakeFrost:
             + feed_entry(NOT_ON_NYAA, "")
         )
         self.announced_ok = False
+        # transmission's error on the torrent: 1 is a tracker's warning
+        self.error, self.error_string = 0, ""
         self.calls: list[dict[str, Any]] = []
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
@@ -701,6 +703,8 @@ class FakeFrost:
                     {
                         "hashString": info_hash,
                         "name": f"Release {info_hash[:2]}",
+                        "error": frost.error,
+                        "errorString": frost.error_string,
                         "trackerStats": [
                             {
                                 "announce": "http://nyaa.tracker.wf:7777/announce",
@@ -777,6 +781,23 @@ def test_reannounce_leaves_a_torrent_the_tracker_took(
 
     assert reannounce(env) == ""
     assert [call["method"] for call in frost.calls] == ["torrent-get"]
+
+
+def test_reannounce_asks_again_when_the_tracker_warned(
+    frost_http: tuple[FakeFrost, dict[str, str]],
+) -> None:
+    """nyaa.si's tracker refuses a hash it doesn't know with a warning, and
+    transmission counts that announce as a success."""
+    frost, env = frost_http
+    frost.announced_ok = True
+    frost.error = 1
+    frost.error_string = "info hash is not authorized with this tracker"
+
+    assert reannounce(env) == "announced again: Release ab\n"
+    assert [call["method"] for call in frost.calls] == [
+        "torrent-get",
+        "torrent-reannounce",
+    ]
 
 
 def test_reannounce_with_nothing_on_nyaa(

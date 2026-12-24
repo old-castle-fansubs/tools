@@ -6,7 +6,10 @@
 # up to an hour before it asks again. This asks again at once: it reads
 # the site's feed, which lists a release once it is out, with its magnet
 # and its nyaa.si page, and has transmission announce each of those
-# torrents whose last announce to nyaa.si's tracker failed. Nothing reaches
+# torrents whose last announce to nyaa.si's tracker failed, or that the
+# tracker answered with "not authorized": that comes as a warning on a
+# reply transmission counts as a success, so it alone shows on the
+# torrent, not on the tracker. Nothing reaches
 # frost from outside; frost asks. A torrent nyaa.si's tracker has taken is
 # left alone, so running it often costs a request to the site and one to
 # transmission.
@@ -53,10 +56,14 @@ hashes=$(curl -fsS --max-time 30 "$FEED_URL" | awk '
 [ -n "$hashes" ] || exit 0
 
 ids=$(printf '%s\n' "$hashes" | jq -R . | jq -sc .)
-stuck=$(rpc "{\"method\":\"torrent-get\",\"arguments\":{\"ids\":$ids,\"fields\":[\"hashString\",\"name\",\"trackerStats\"]}}" |
+stuck=$(rpc "{\"method\":\"torrent-get\",\"arguments\":{\"ids\":$ids,\"fields\":[\"hashString\",\"name\",\"error\",\"errorString\",\"trackerStats\"]}}" |
     jq -r --arg tracker "$TRACKER" '
         .arguments.torrents[]
-        | select(any(.trackerStats[]; (.announce | contains($tracker)) and (.lastAnnounceSucceeded | not)))
+        | select(
+            any(.trackerStats[]; (.announce | contains($tracker)) and (.lastAnnounceSucceeded | not))
+            # error 1 and 2: a warning or an error from a tracker
+            or ((.error == 1 or .error == 2) and (.errorString | test("not authorized"; "i")))
+        )
         | "\(.hashString) \(.name)"')
 
 printf '%s\n' "$stuck" | while read -r hash name; do
